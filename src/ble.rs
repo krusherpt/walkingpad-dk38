@@ -933,3 +933,28 @@ pub fn speed_bounds(state: &SharedState) -> (f64, f64) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vendor_speed_raw_maps_kmh_to_tenths_of_mph() {
+        // Verified against the pad: 3.2 km/h = 2.0 mph -> raw 20 (2.0 * 10).
+        assert_eq!(vendor_speed_raw(3.2), 20);
+        assert_eq!(vendor_speed_raw(0.8), 5); // 0.5 mph minimum
+        assert_eq!(vendor_speed_raw(6.4), 40); // 4.0 mph maximum
+        assert_eq!(vendor_speed_raw(0.0), 0);
+        assert_eq!(vendor_speed_raw(1000.0), 255);
+    }
+
+    #[test]
+    fn huawei_unlock_frame_uses_last_six_hex_chars() {
+        assert_eq!(
+            huawei_unlock_frame("ESLinker-C5B365"),
+            Some([0x01, 0x00, 0x0c, 0x05, 0x0b, 0x03, 0x06, 0x05])
+        );
+        assert_eq!(huawei_unlock_frame("ESLinker"), None);
+        assert_eq!(huawei_unlock_frame("ESLinker-GGGGGG"), None);
+    }
+}
+
