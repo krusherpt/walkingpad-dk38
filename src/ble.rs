@@ -552,7 +552,10 @@ async fn connected_loop(
                                 vendor_last_keepalive = now;
                                 if vendor_last_raw != Some(raw) {
                                     vendor_last_raw = Some(raw);
-                                    tracing::debug!("vendor speed keepalive raw={raw} ({target:.1} km/h)");
+                                    tracing::debug!(
+                                        "vendor speed keepalive raw={raw} ({:.1} mph)",
+                                        crate::units::kmh_to_mph(target)
+                                    );
                                 }
                             }
                         }
@@ -681,7 +684,13 @@ async fn connected_loop(
                                         pending_speed = None;
                                     } else {
                                         pending_speed = Some(kmh);
-                                        state::push_event(state, format!("Target speed {kmh:.1} km/h queued — applies when the belt moves"));
+                                        state::push_event(
+                                            state,
+                                            format!(
+                                                "Target speed {:.1} mph queued — applies when the belt moves",
+                                                crate::units::kmh_to_mph(kmh)
+                                            ),
+                                        );
                                     }
                                 }
                                 ControlCommand::StartOrResume => {
@@ -737,8 +746,9 @@ async fn connected_loop(
                         match b[0] {
                             0xE0 if b.len() >= 3 => {
                                 // Vendor speed frame: raw = mph * 10; convert to km/h.
-                                let kmh = (b[2] as f64 / 10.0) / 0.62137;
-                                tracing::debug!("vendor speed frame raw={} ({kmh:.2} km/h)", b[2]);
+                                let mph = b[2] as f64 / 10.0;
+                                let kmh = crate::units::mph_to_kmh(mph);
+                                tracing::debug!("vendor speed frame raw={} ({mph:.1} mph)", b[2]);
                                 let now = Instant::now();
                                 let mut st = state.lock().unwrap();
                                 st.data.speed_kmh = Some(kmh);
@@ -788,7 +798,10 @@ async fn connected_loop(
                                         vendor_last_keepalive = Instant::now() - Duration::from_secs(1);
                                         state::push_event(
                                             state,
-                                            format!("Belt running at {live_speed:.1} km/h — vendor keepalive tracking"),
+                                            format!(
+                                                "Belt running at {:.1} mph — vendor keepalive tracking",
+                                                crate::units::kmh_to_mph(live_speed)
+                                            ),
                                         );
                                     }
                                 } else if vendor_send_enabled {
@@ -816,7 +829,13 @@ async fn connected_loop(
                                     let cmd = ControlCommand::SetTargetSpeed(target);
                                     if let Ok(bytes) = cmd.encode() {
                                         match write_command_sequence(&peripheral, &control, &bytes).await {
-                                            Ok(()) => state::push_event(state, format!("Sent target speed {target:.1} km/h")),
+                                            Ok(()) => state::push_event(
+                                                state,
+                                                format!(
+                                                    "Sent target speed {:.1} mph",
+                                                    crate::units::kmh_to_mph(target)
+                                                ),
+                                            ),
                                             Err(e) => {
                                                 pending_speed = Some(target);
                                                 state::push_event(state, format!("set target speed failed: {e:#}"));
@@ -927,14 +946,18 @@ async fn run_vendor_command(
                 state::push_event(
                     state,
                     format!(
-                        "Control → target speed {kmh:.1} km/h (vendor raw {})",
+                        "Control → target speed {:.1} mph (vendor raw {})",
+                        crate::units::kmh_to_mph(kmh),
                         vendor_speed_raw(kmh)
                     ),
                 );
             } else {
                 state::push_event(
                     state,
-                    format!("Target speed {kmh:.1} km/h queued — press Start to apply"),
+                    format!(
+                        "Target speed {:.1} mph queued — press Start to apply",
+                        crate::units::kmh_to_mph(kmh)
+                    ),
                 );
             }
         }
@@ -952,7 +975,8 @@ async fn run_vendor_command(
             state::push_event(
                 state,
                 format!(
-                    "Control → start (vendor target {target:.1} km/h, raw {})",
+                    "Control → start (vendor target {:.1} mph, raw {})",
+                    crate::units::kmh_to_mph(target),
                     vendor_speed_raw(target)
                 ),
             );
@@ -1019,7 +1043,9 @@ async fn write_vendor(peripheral: &Peripheral, characteristic: &Characteristic, 
 /// The pad travels in 0.1 mph steps (1 mph = 1.6 km/h in its firmware), so the
 /// Besyfit app sends `round(kmh * 0.62137 * 10)`: 3.2 km/h -> 20 (2.0 mph).
 fn vendor_speed_raw(kmh: f64) -> u8 {
-    (kmh * 0.62137 * 10.0).round().clamp(0.0, 255.0) as u8
+    (crate::units::kmh_to_mph(kmh) * 10.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 /// Build the Huawei/ESLinker FTMS unlock frame from the device name suffix.

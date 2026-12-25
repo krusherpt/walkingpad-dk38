@@ -1,7 +1,6 @@
 //! System tray icon (KDE/freedesktop StatusNotifierItem via ksni).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use eframe::egui;
 use egui::ViewportCommand;
@@ -36,7 +35,6 @@ pub struct TrayApp {
     state: SharedState,
     tx: UnboundedSender<BleCommand>,
     ctx: egui::Context,
-    quit: Arc<AtomicBool>,
 }
 
 impl TrayApp {
@@ -66,9 +64,9 @@ impl Tray for TrayApp {
         let st = self.state.lock().unwrap();
         if st.connection == ConnectionState::Connected {
             format!(
-                "WalkingPad DK-38 — {:.1} km/h · {:.2} km",
-                st.data.speed_kmh(),
-                st.data.distance_km()
+                "WalkingPad DK-38 — {:.1} mph · {:.2} mi",
+                crate::units::kmh_to_mph(st.data.speed_kmh()),
+                st.data.distance_miles()
             )
         } else {
             format!("WalkingPad DK-38 — {}", st.connection.label())
@@ -141,7 +139,6 @@ impl Tray for TrayApp {
         items.push(MenuItem::Separator);
         items.push(
             item("Quit", |t| {
-                t.quit.store(true, Ordering::SeqCst);
                 t.ctx.send_viewport_cmd(ViewportCommand::Close);
                 t.ctx.request_repaint();
             })
@@ -156,14 +153,8 @@ pub fn start(
     state: SharedState,
     tx: UnboundedSender<BleCommand>,
     ctx: egui::Context,
-    quit: Arc<AtomicBool>,
 ) -> Option<TrayHandle> {
-    let tray = TrayApp {
-        state,
-        tx,
-        ctx,
-        quit,
-    };
+    let tray = TrayApp { state, tx, ctx };
     match tray.spawn() {
         Ok(handle) => Some(handle),
         Err(e) => {
@@ -177,7 +168,7 @@ pub fn start(
 mod tests {
     use super::*;
     use crate::state::PadState;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     fn tray_app(state: SharedState) -> TrayApp {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -185,7 +176,6 @@ mod tests {
             state,
             tx,
             ctx: egui::Context::default(),
-            quit: Arc::new(AtomicBool::new(false)),
         }
     }
 

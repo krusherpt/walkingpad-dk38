@@ -14,6 +14,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::state::{DiscordState, PadState, SharedState};
+use crate::units;
 
 const DISPLAY_NAME: &str = "Walking Pad";
 
@@ -146,11 +147,12 @@ fn build_activity(snap: &PadState) -> Option<DesiredActivity> {
         return None;
     }
 
-    let speed = snap.data.speed_kmh();
-    let distance_km = snap.data.distance_km();
+    let speed_mph = units::kmh_to_mph(snap.data.speed_kmh());
+    let distance_mi =
+        units::meters_to_miles(snap.data.total_distance_m.unwrap_or(0) as f64);
 
-    let details = format!("{speed:.1} km/h");
-    let mut state_parts = vec![format!("{distance_km:.2} km")];
+    let details = format!("{speed_mph:.1} mph");
+    let mut state_parts = vec![format!("{distance_mi:.2} mi")];
     if let Some(kcal) = snap.data.total_energy_kcal {
         if kcal > 0 {
             state_parts.push(format!("{kcal} kcal"));

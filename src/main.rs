@@ -6,6 +6,7 @@ mod plugins;
 mod state;
 mod tray;
 mod ui;
+mod units;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -58,7 +59,7 @@ struct Cli {
     #[arg(long)]
     no_auto_connect: bool,
 
-    /// One-shot control command (auto-connects, sends, exits): `start`, `pause`, `stop`, `speed=3.2`
+    /// One-shot control command (auto-connects, sends, exits): `start`, `pause`, `stop`, `speed=2.0` (mph)
     #[arg(long, env = "WALKINGPAD_COMMAND")]
     command: Option<String>,
 
@@ -214,9 +215,9 @@ fn main() -> Result<()> {
                             ConnectionState::Connected => {
                                 let d = &st.data;
                                 println!(
-                                    "{:>5.1} km/h | {:>6.2} km | {} | {} kcal | discord: {}",
-                                    d.speed_kmh(),
-                                    d.distance_km(),
+                                    "{:>5.1} mph | {:>5.2} mi | {} | {} kcal | discord: {}",
+                                    units::kmh_to_mph(d.speed_kmh()),
+                                    d.distance_miles(),
                                     d.elapsed_s.map(fmt_duration).unwrap_or_else(|| "--:--".into()),
                                     d.total_energy_kcal
                                         .map(|k| k.to_string())
@@ -341,10 +342,10 @@ fn parse_command(text: &str) -> Result<ControlCommand> {
     } else if t == "stop" {
         Ok(ControlCommand::Stop)
     } else if let Some(rest) = t.strip_prefix("speed=") {
-        let kmh: f64 = rest.trim().parse().with_context(|| format!("bad speed `{rest}`"))?;
-        Ok(ControlCommand::SetTargetSpeed(kmh))
+        let mph: f64 = rest.trim().parse().with_context(|| format!("bad speed `{rest}`"))?;
+        Ok(ControlCommand::SetTargetSpeed(units::mph_to_kmh(mph)))
     } else {
-        bail!("unknown command `{text}` (use start, pause, stop, speed=<km/h>)")
+        bail!("unknown command `{text}` (use start, pause, stop, speed=<mph>)")
     }
 }
 

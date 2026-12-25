@@ -10,6 +10,8 @@
 
 use anyhow::{bail, Result};
 
+use crate::units;
+
 pub const FLAG_MORE_DATA: u16 = 1 << 0;
 pub const FLAG_AVERAGE_SPEED: u16 = 1 << 1;
 pub const FLAG_TOTAL_DISTANCE: u16 = 1 << 2;
@@ -172,6 +174,12 @@ impl TreadmillData {
     }
 }
 
+impl TreadmillData {
+    pub fn distance_miles(&self) -> f64 {
+        units::meters_to_miles(self.total_distance_m.unwrap_or(0) as f64)
+    }
+}
+
 /// Integrate distance/elapsed/energy from vendor `0xE0` speed frames.
 ///
 /// Once the ESLinker vendor link is engaged the pad stops FTMS Treadmill Data,
@@ -296,7 +304,9 @@ impl ControlCommand {
     pub fn label(&self) -> String {
         match *self {
             ControlCommand::RequestControl => "request control".into(),
-            ControlCommand::SetTargetSpeed(kmh) => format!("set target speed {kmh:.1} km/h"),
+            ControlCommand::SetTargetSpeed(kmh) => {
+                format!("set target speed {:.1} mph", units::kmh_to_mph(kmh))
+            }
             ControlCommand::StartOrResume => "start/resume".into(),
             ControlCommand::Stop => "stop".into(),
             ControlCommand::Pause => "pause".into(),
@@ -378,7 +388,10 @@ pub fn describe_machine_status(bytes: &[u8]) -> Option<String> {
         0x04 => {
             if bytes.len() >= 3 {
                 let kmh = u16::from_le_bytes([bytes[1], bytes[2]]) as f64 / 100.0;
-                format!("Target speed changed to {kmh:.1} km/h")
+                format!(
+                    "Target speed changed to {:.1} mph",
+                    units::kmh_to_mph(kmh)
+                )
             } else {
                 "Target speed changed".to_string()
             }
@@ -567,7 +580,7 @@ mod tests {
     #[test]
     fn describes_target_speed_status() {
         let s = describe_machine_status(&[0x04, 0x90, 0x01]).unwrap();
-        assert_eq!(s, "Target speed changed to 4.0 km/h");
+        assert_eq!(s, "Target speed changed to 2.5 mph");
         assert_eq!(describe_machine_status(&[0xff]).unwrap(), "Control permission lost");
     }
 }

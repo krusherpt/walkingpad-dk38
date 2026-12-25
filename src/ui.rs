@@ -1,7 +1,5 @@
 //! egui controller GUI.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
@@ -11,6 +9,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::ble::BleCommand;
 use crate::ftms::ControlCommand;
 use crate::state::{ConnectionState, PadState, SharedState};
+use crate::units;
 
 const BG: Color32 = Color32::from_rgb(18, 20, 25);
 const CARD: Color32 = Color32::from_rgb(28, 31, 39);
@@ -41,7 +40,6 @@ pub struct App {
     initialized: bool,
     pending_confirm: Option<ControlRequest>,
     tray: Option<crate::tray::TrayHandle>,
-    tray_quit: Arc<AtomicBool>,
     last_tray_key: String,
 }
 
@@ -57,26 +55,19 @@ impl App {
             let st = state.lock().unwrap();
             (st.discord.enabled, st.discord.client_id.clone(), st.target_speed)
         };
-        let tray_quit = Arc::new(AtomicBool::new(false));
-        let tray = crate::tray::start(
-            state.clone(),
-            tx.clone(),
-            cc.egui_ctx.clone(),
-            tray_quit.clone(),
-        );
+        let tray = crate::tray::start(state.clone(), tx.clone(), cc.egui_ctx.clone());
         Self {
             state,
             tx,
             selector,
             discord_enabled: enabled,
             discord_client_id: client_id,
-            speed_slider: target,
+            speed_slider: units::kmh_to_mph(target),
             slider_touched: false,
             show_settings: false,
             initialized: false,
             pending_confirm: None,
             tray,
-            tray_quit,
             last_tray_key: String::new(),
         }
     }
@@ -108,25 +99,8 @@ impl eframe::App for App {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let st = { self.state.lock().unwrap().clone() };
 
-        // Window close button hides to the tray; the tray's Quit item sets the flag.
-        let quit = self.tray_quit.load(Ordering::SeqCst);
-        if self.tray.is_some()
-            && !quit
-            && root_ui
-                .ctx()
-                .input(|i| i.viewport().close_requested())
-        {
-            root_ui
-                .ctx()
-                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            root_ui
-                .ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            root_ui.ctx().request_repaint();
-        }
-
         if !self.initialized {
-            self.speed_slider = st.target_speed;
+            self.speed_slider = units::kmh_to_mph(st.target_speed);
             self.initialized = true;
         }
 
@@ -141,11 +115,15 @@ impl eframe::App for App {
             }
         }
 
-        let (min_speed, max_speed) = speed_bounds(&st);
+        let (min_speed_kmh, max_speed_kmh) = speed_bounds(&st);
+        // Slider is shown in mph (the pad's native display unit), snapped to
+        // 0.1 mph steps; state and control commands stay in km/h.
+        let min_speed = (units::kmh_to_mph(min_speed_kmh) * 10.0).floor() / 10.0;
+        let max_speed = (units::kmh_to_mph(max_speed_kmh) * 10.0).ceil() / 10.0;
         let step_speed = st
             .speed_range
             .as_ref()
-            .map(|r| r.increment_kmh)
+            .map(|r| (units::kmh_to_mph(r.increment_kmh).max(0.1) * 10.0).round() / 10.0)
             .unwrap_or(0.1);
         let connected = st.connection == ConnectionState::Connected;
         if !connected {
@@ -154,7 +132,8 @@ impl eframe::App for App {
         if !self.slider_touched {
             // While the user has not grabbed the slider, follow the pad's live
             // speed / target so we never send an unintended speed change.
-            self.speed_slider = st.target_speed.clamp(min_speed, max_speed);
+            self.speed_slider =
+                units::kmh_to_mph(st.target_speed).clamp(min_speed, max_speed);
         }
         self.speed_slider = self.speed_slider.clamp(min_speed, max_speed);
         let control_ready = connected && st.control_allowed;
@@ -168,8 +147,8 @@ impl eframe::App for App {
                         "Today —".to_string()
                     } else {
                         format!(
-                            "Today {:.2} km · {}",
-                            st.today_distance_m as f64 / 1000.0,
+                            "Today {:.2} mi · {}",
+                            units::meters_to_miles(st.today_distance_m as f64),
                             fmt_elapsed(st.today_elapsed_s.min(u16::MAX as u64) as u16)
                         )
                     };
@@ -280,19 +259,22 @@ impl eframe::App for App {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(6.0);
                                 ui.label(RichText::new("CURRENT SPEED").size(11.0).color(MUTED));
-                                let speed = st.data.speed_kmh();
+                                let speed = units::kmh_to_mph(st.data.speed_kmh());
                                 ui.label(
                                     RichText::new(format!("{speed:.1}"))
                                         .size(76.0)
                                         .strong()
                                         .color(if speed > 0.05 { ACCENT } else { FG }),
                                 );
-                                ui.label(RichText::new("km/h").size(15.0).color(MUTED));
+                                ui.label(RichText::new("mph").size(15.0).color(MUTED));
                                 ui.add_space(2.0);
                                 ui.label(
-                                    RichText::new(format!("Target {:.1} km/h", st.target_speed))
-                                        .size(12.0)
-                                        .color(MUTED),
+                                    RichText::new(format!(
+                                        "Target {:.1} mph",
+                                        units::kmh_to_mph(st.target_speed)
+                                    ))
+                                    .size(12.0)
+                                    .color(MUTED),
                                 );
                             });
                         });
@@ -301,8 +283,8 @@ impl eframe::App for App {
                             metric_tile(
                                 &mut c[0],
                                 "Distance",
-                                &format!("{:.2}", st.data.distance_km()),
-                                "km",
+                                &format!("{:.2}", st.data.distance_miles()),
+                                "mi",
                                 BLUE,
                             );
                             metric_tile(
@@ -332,7 +314,7 @@ impl eframe::App for App {
                                 &mut c[1],
                                 "Pace",
                                 &fmt_pace(st.data.speed_kmh()),
-                                "min/km",
+                                "min/mi",
                                 FG,
                             );
                         });
@@ -372,7 +354,7 @@ impl eframe::App for App {
                                 self.request_control(
                                     &st,
                                     ControlRequest::Start {
-                                        target: self.speed_slider,
+                                        target: units::mph_to_kmh(self.speed_slider),
                                     },
                                 );
                             }
@@ -412,7 +394,7 @@ impl eframe::App for App {
                                 )
                                 .step_by(step_speed)
                                 .fixed_decimals(1)
-                                .suffix(" km/h"),
+                                .suffix(" mph"),
                             );
                             if slider.changed() {
                                 self.slider_touched = true;
@@ -426,7 +408,7 @@ impl eframe::App for App {
                                 self.request_control(
                                     &st,
                                     ControlRequest::Single(ControlCommand::SetTargetSpeed(
-                                        self.speed_slider,
+                                        units::mph_to_kmh(self.speed_slider),
                                     )),
                                 );
                             }
@@ -434,7 +416,7 @@ impl eframe::App for App {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!(
-                                "Speed bounds {:.1}–{:.1} km/h from the pad's Supported Speed Range. Speed targets are sent only once the belt is moving (FTMS cold-start safety).",
+                                "Speed bounds {:.1}–{:.1} mph from the pad's Supported Speed Range. Speed targets are sent only once the belt is moving (FTMS cold-start safety).",
                                 min_speed, max_speed
                             ))
                             .size(11.0)
@@ -607,11 +589,13 @@ impl eframe::App for App {
         if let Some(req) = self.pending_confirm {
             let mut open = true;
             let action = match req {
-                ControlRequest::Start { target } => format!("Start belt at {target:.1} km/h"),
+                ControlRequest::Start { target } => {
+                    format!("Start belt at {:.1} mph", units::kmh_to_mph(target))
+                }
                 ControlRequest::Single(ControlCommand::Pause) => "Pause belt".to_string(),
                 ControlRequest::Single(ControlCommand::Stop) => "Stop belt".to_string(),
                 ControlRequest::Single(ControlCommand::SetTargetSpeed(kmh)) => {
-                    format!("Set speed to {kmh:.1} km/h")
+                    format!("Set speed to {:.1} mph", units::kmh_to_mph(kmh))
                 }
                 ControlRequest::Single(other) => format!("{other:?}"),
             };
@@ -630,9 +614,9 @@ impl eframe::App for App {
                     ui.add_space(4.0);
                     ui.label(RichText::new(format!("Requested: {action}")).strong());
                     ui.label(format!(
-                        "Belt now: {:.1} km/h · {:.2} km · {}",
-                        st.data.speed_kmh(),
-                        st.data.distance_km(),
+                        "Belt now: {:.1} mph · {:.2} mi · {}",
+                        units::kmh_to_mph(st.data.speed_kmh()),
+                        st.data.distance_miles(),
                         st.data
                             .elapsed_s
                             .map(fmt_elapsed)
@@ -751,12 +735,13 @@ fn fmt_elapsed(secs: u16) -> String {
 }
 
 fn fmt_pace(speed_kmh: f64) -> String {
-    if speed_kmh < 0.05 {
+    let mph = units::kmh_to_mph(speed_kmh);
+    if mph < 0.05 {
         return "—".to_string();
     }
-    let secs_per_km = 3600.0 / speed_kmh;
-    let min = (secs_per_km / 60.0).floor() as u32;
-    let sec = (secs_per_km % 60.0).round() as u32;
+    let secs_per_mile = 3600.0 / mph;
+    let min = (secs_per_mile / 60.0).floor() as u32;
+    let sec = (secs_per_mile % 60.0).round() as u32;
     if sec >= 60 {
         format!("{}:{:02}", min + 1, 0)
     } else {

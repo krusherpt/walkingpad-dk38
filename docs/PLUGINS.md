@@ -60,12 +60,18 @@ On change and every 5 s (heartbeat):
   "today_elapsed_s": 2100,
   "target_speed_kmh": 3.2,
   "speed_range_kmh": [0.5, 4.0],
+  "speed_mph": 2.0,
+  "distance_mi": 0.83,
+  "today_distance_mi": 1.52,
+  "target_speed_mph": 2.0,
+  "speed_range_mph": [0.3, 2.5],
   "timestamp_ms": 1766660000000
 }
 ```
 
 - `connection` is one of `disconnected`, `scanning`, `connecting`, `connected`, `reconnecting`.
-- `distance_m`, `distance_km`, `elapsed_s`, `energy_kcal` and `speed_range_kmh` are `null` until the pad has provided them.
+- `distance_m`, `distance_km`, `distance_mi`, `elapsed_s`, `energy_kcal`, `speed_range_kmh` and `speed_range_mph` are `null` until the pad has provided them.
+- `*_kmh` / `*_m` / `*_km` fields are the canonical SI values; `speed_mph`, `distance_mi`, `today_distance_mi`, `target_speed_mph` and `speed_range_mph` are the same values rounded for imperial display (the GUI/tray/Discord default).
 - `today_distance_m` / `today_elapsed_s` are today's persisted totals (completed
   sessions in `~/.local/share/walkingpad-dk38/sessions.jsonl` plus the active
   session's observed distance/time).

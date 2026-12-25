@@ -33,6 +33,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::ble::BleCommand;
 use crate::ftms::ControlCommand;
 use crate::state::{self, ConnectionState, PadState, PluginStatus, SharedState};
+use crate::units;
 
 const PROTOCOL_VERSION: u32 = 1;
 const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -430,6 +431,16 @@ fn build_state_message(snap: &PadState) -> (String, String) {
         .speed_range
         .as_ref()
         .map(|r| [r.min_kmh, r.max_kmh]);
+    let round1 = |v: f64| (v * 10.0).round() / 10.0;
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    let speed_mph = round1(units::kmh_to_mph(snap.data.speed_kmh()));
+    let distance_mi = distance_m.map(|m| round2(units::meters_to_miles(m as f64)));
+    let today_distance_mi = round2(units::meters_to_miles(snap.today_distance_m as f64));
+    let target_mph = round1(units::kmh_to_mph(snap.target_speed));
+    let speed_range_mph = snap
+        .speed_range
+        .as_ref()
+        .map(|r| [round1(units::kmh_to_mph(r.min_kmh)), round1(units::kmh_to_mph(r.max_kmh))]);
 
     let key = format!(
         "{connected}|{control_ready}|{speed:.1}|{distance_m:?}|{elapsed_s:?}|{energy_kcal:?}|{today_distance_m}|{today_elapsed_s}|{target:.1}|{speed_range:?}"
@@ -457,6 +468,11 @@ fn build_state_message(snap: &PadState) -> (String, String) {
         "today_elapsed_s": today_elapsed_s,
         "target_speed_kmh": target,
         "speed_range_kmh": speed_range,
+        "speed_mph": speed_mph,
+        "distance_mi": distance_mi,
+        "today_distance_mi": today_distance_mi,
+        "target_speed_mph": target_mph,
+        "speed_range_mph": speed_range_mph,
         "timestamp_ms": now_ms,
     });
 
@@ -485,7 +501,10 @@ fn handle_plugin_line(
         "set_speed" | "set_target_speed" => match value.get("kmh").and_then(Value::as_f64) {
             Some(kmh) => {
                 let _ = ble_tx.send(BleCommand::Control(ControlCommand::SetTargetSpeed(kmh)));
-                state::push_event(state, format!("Plugin `{name}`: set speed {kmh:.1} km/h"));
+                state::push_event(
+                    state,
+                    format!("Plugin `{name}`: set speed {:.1} mph", units::kmh_to_mph(kmh)),
+                );
             }
             None => {
                 state::push_event(state, format!("Plugin `{name}`: set_speed requires `kmh`"));
@@ -553,6 +572,10 @@ mod tests {
         assert_eq!(v["today_distance_m"], 2450);
         assert_eq!(v["today_elapsed_s"], 2100);
         assert_eq!(v["target_speed_kmh"], 3.2);
+        assert_eq!(v["speed_mph"], 2.0);
+        assert_eq!(v["distance_mi"], 0.83);
+        assert_eq!(v["today_distance_mi"], 1.52);
+        assert_eq!(v["target_speed_mph"], 2.0);
 
         // Changing a metric changes the change-detection key.
         snap.data.speed_kmh = Some(3.3);

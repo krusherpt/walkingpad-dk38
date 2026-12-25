@@ -10,6 +10,9 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 - **Discord Rich Presence**: current speed, distance and session timer
 - External **plugin system** (example: HTTP bridge for a Samsung Galaxy Watch)
 - **Session history** (JSONL) and live "Today" distance/time totals
+- **Imperial display** (mph, miles, min/mi) in the GUI, tray, Discord, CLI and
+  event log, matching the pad's native units; JSON/plugin state includes both
+  SI and imperial fields
 - Single binary for Linux (egui GUI + `--headless` mode), custom window icon and a
   **system tray** (show/hide, start/pause/stop, quit)
 
@@ -91,7 +94,7 @@ flowchart LR
   pad reports flags `0x0484` (speed, total distance, energy, elapsed time).
 - **Discord** (`src/discord.rs`): local Discord IPC (`discord-ipc-0..9`,
   including Vesktop's arRPC socket), SET_ACTIVITY with
-  `details = "3.2 km/h"`, `state = "1.33 km · 92 kcal"` and a session start
+  `details = "2.0 mph"`, `state = "0.83 mi · 92 kcal"` and a session start
   timestamp for the elapsed timer. Clears the activity when the pad
   disconnects or stops sending telemetry for 15 s.
 - **Plugins** (`src/plugins.rs`): spawns the executables listed in
@@ -142,10 +145,12 @@ cargo build --release
 | `--no-auto-connect` | off | Wait for the GUI Connect button |
 | `--control` | off in `--headless` | Allow belt control in headless mode (engages on first command/plugin command) |
 | `--no-control` | off | Force read-only mode (telemetry + Discord only) |
-| `--command <cmd>` | `WALKINGPAD_COMMAND` | One-shot control (`start`, `pause`, `stop`, `speed=3.2`, `speed=live`), then exit |
+| `--command <cmd>` | `WALKINGPAD_COMMAND` | One-shot control (`start`, `pause`, `stop`, `speed=2.0` (mph), `speed=live`), then exit |
 
-`--command speed=live` sends the speed the belt is already running at (a no-op
-target) which is useful for verifying control permission safely.
+`--command speed=<mph>` takes the speed in mph (the pad's native display unit)
+and converts it to km/h internally. `speed=live` sends the speed the belt is
+already running at (a no-op target), useful for verifying control permission
+safely.
 
 **Control is opt-in for the long-running tracker.** The GUI starts with control
 allowed but on standby: it uses read-only FTMS telemetry until the first button
@@ -163,9 +168,10 @@ plugins to drive the belt.
   Show window, Hide window, Start / Resume, Pause, Stop, Quit. Belt-control
   items only appear after control has been engaged in the window; before that
   the menu shows "Open window to engage belt control" (or "Read-only" in
-  `--no-control`). Closing the window hides it to the tray; use **Quit** to
-  actually exit. If no tray host is available the app falls back to normal
-  window-close behavior and logs a warning.
+  `--no-control`). The window close button exits the app (flushing history);
+  **Hide window** hides it to the tray, **Show window** brings it back, and
+  **Quit** also exits. If no tray host is available the app logs a warning and
+  runs without a tray icon.
 - `contrib/install.sh` installs the release binary to `~/.local/bin`, the icon
   to `~/.local/share/icons/hicolor/128x128/apps/walkingpad-dk38.png` and the
   launcher to `~/.local/share/applications/walkingpad-dk38.desktop`.
@@ -224,8 +230,8 @@ pass its ID (or set `DISCORD_CLIENT_ID`) if you want a dedicated name.
 
 While live the activity shows:
 
-- details: `3.2 km/h`
-- state: `1.33 km · 92 kcal`
+- details: `2.0 mph`
+- state: `0.83 mi · 92 kcal`
 - elapsed timer from the pad's `elapsed_s`
 
 ### Plugins and Galaxy Watch
@@ -235,6 +241,9 @@ See [docs/PLUGINS.md](docs/PLUGINS.md). The bundled example
 `http://<host>:8787/activity` (read-only by default, `--allow-control` to also
 forward commands). Point a Wear OS / Galaxy Watch app at that URL on the same
 Wi-Fi network, or write a custom plugin for your preferred watch transport.
+State messages keep the canonical SI fields (`speed_kmh`, `distance_m`, ...)
+and include imperial fields (`speed_mph`, `distance_mi`, `today_distance_mi`,
+`target_speed_mph`, `speed_range_mph`).
 
 ## systemd user unit (headless)
 
@@ -247,6 +256,10 @@ systemctl --user daemon-reload
 systemctl --user enable --now walkingpad-dk38
 ```
 
+Only one BLE connection is possible at a time. Before opening the GUI, stop the
+headless service (`systemctl --user stop walkingpad-dk38`); resume it after
+closing the GUI (`systemctl --user start walkingpad-dk38`).
+
 ## Project layout
 
 ```
@@ -254,6 +267,7 @@ src/ftms.rs     FTMS decode/encode + vendor metric integration + tests
 src/ble.rs      scan/connect/subscribe/control
 src/state.rs    shared PadState
 src/history.rs  JSONL session history + today totals + tests
+src/units.rs    imperial display conversions (mph, miles) + tests
 src/discord.rs  Discord IPC Rich Presence
 src/plugins.rs  plugin host + tests
 src/ui.rs       egui GUI
@@ -281,6 +295,8 @@ connected are counted, so restarting the tracker mid-walk does not duplicate
 earlier distance. Today's totals (completed + active) are exposed in the GUI
 header and in plugin `state` messages as `today_distance_m` / `today_elapsed_s`.
 Energy in vendor-control mode is an estimate (`0.018 × km/h × seconds`).
+The GUI, tray, Discord activity, headless log and control messages display
+imperial units (mph, miles, min/mi); the JSONL file keeps canonical SI fields.
 
 ## License
 

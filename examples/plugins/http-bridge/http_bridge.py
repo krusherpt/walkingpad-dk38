@@ -90,7 +90,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "name": "walkingpad-dk38 http-bridge",
                     "endpoints": {
-                        "GET /activity": "latest pad state (speed_kmh, distance_m, distance_km, elapsed_s, energy_kcal, today_distance_m, today_elapsed_s)",
+                        "GET /activity": "latest pad state (SI: speed_kmh, distance_m, distance_km, elapsed_s, energy_kcal, today_distance_m, today_elapsed_s; imperial: speed_mph, distance_mi, today_distance_mi)",
                         "POST /command": "forward a control command (only with --allow-control)",
                     },
                 },
