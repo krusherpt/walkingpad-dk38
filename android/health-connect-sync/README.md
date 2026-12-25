@@ -70,20 +70,26 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    ```sh
    cat ~/.config/walkingpad-dk38/bridge-token
    ```
-2. On the phone, open **Samsung Health → Settings → Health Connect**, connect
-   Samsung Health to Health Connect and allow sharing/sync. (On Android 13 or
-   lower, install/update the Health Connect app from Play Store; Android 14+
-   includes it as a system module.)
+2. On the phone, open **Samsung Health → Settings → Health Connect**, tap
+   **Get started**, allow Samsung Health data sharing, then open
+   **Settings → Health Connect → App permissions → Samsung Health** and allow
+   exercise, distance and calories. Turn on **Settings → Sync with Samsung
+   Cloud**. (On Android 13 or lower, install/update the Health Connect app
+   from Play Store; Android 14+ includes it as a system module. If you grant
+   permissions via Android Settings → Health Connect instead, launch Samsung
+   Health afterwards.)
 3. Open **WalkingPad Health Sync**:
    - Desktop URL: `http://192.168.1.29:8787` (the desktop's LAN IP; change it
      if different)
    - Bearer token: paste from step 1
    - Tap **Grant Health Connect access** and allow exercise, distance and
      total calories write permissions.
-   - Tap **Sync sessions to Health Connect**.
+   - Tap **Sync sessions to Health Connect**. Leave **Auto-sync every 15 min**
+     checked to schedule a `WorkManager` periodic sync (network required).
 4. Open Samsung Health home and pull to refresh (or reopen the app) to let it
    retrieve the new Health Connect records. The walk should appear as a walking
-   exercise with distance and calories.
+   exercise with distance and calories. Samsung Health retrieves new Health
+   Connect data on refresh; there is no push from Health Connect.
 
 The phone and desktop must be on the same Wi-Fi network. The bridge must have
 `--host 0.0.0.0` (default) and a token (auto-created at
