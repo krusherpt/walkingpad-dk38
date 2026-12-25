@@ -35,10 +35,10 @@ is ignored. Using a fresh timestamp means re-sync is idempotent (no duplicates)
 and edits to activity/notes in the desktop GUI are picked up on the next sync.
 
 Metadata uses `Metadata.activelyRecorded` (the user started the pad session)
-and `Device(type = TYPE_FITNESS_MACHINE, manufacturer = "Lichico", model =
-"DK-38AB-2")`. `TYPE_FITNESS_MACHINE` is an extended device type; Health
-Connect treats it as `TYPE_UNKNOWN` if the extended-device feature is not
-available, so it is safe on older builds.
+and `Device(type = TYPE_UNKNOWN, manufacturer = "Lichico", model = "DK-38AB-2")`.
+`connect-client:1.1.0` does not expose the extended `TYPE_FITNESS_MACHINE`
+constant (verified by CI compile), so the pad is attributed via
+manufacturer/model with `TYPE_UNKNOWN`.
 
 The app only requests write permissions for these three types; it does not read
 your health data.
@@ -153,8 +153,9 @@ Sources checked (2026-12-25):
   zone offsets; metadata attribution.
 - [Android Developers: Health Connect metadata](https://developer.android.com/health-and-fitness/health-connect/metadata)
   — recording methods (`activelyRecorded` vs `autoRecorded` vs `manualEntry`),
-  device type/manufacturer/model, extended device types and
-  `TYPE_FITNESS_MACHINE`.
+  device type/manufacturer/model, extended device types (e.g.
+  `TYPE_FITNESS_MACHINE`; not present in `connect-client:1.1.0`, so this app
+  uses `TYPE_UNKNOWN` + manufacturer/model).
 - [Android Developers: Workout experiences](https://developer.android.com/health-and-fitness/health-connect/experiences/workouts)
   — `ExerciseSessionRecord` fields, associated data types, and WorkManager for
   deferred writes/syncing.

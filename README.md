@@ -301,9 +301,10 @@ Records use deterministic `clientRecordId`s (`wp-ex-<id>`, `wp-dist-<id>`,
 `wp-cal-<id>`) and a fresh `clientRecordVersion` per sync so `insertRecords`
 upserts instead of duplicating (Health Connect only overwrites when the version
 is higher). Metadata uses `activelyRecorded` with
-`Device(TYPE_FITNESS_MACHINE, "Lichico", "DK-38AB-2")`. The app supports manual
-sync and an optional 15-minute `WorkManager` auto-sync (network required, writes
-only — no Health Connect background-read permission).
+`Device(TYPE_UNKNOWN, "Lichico", "DK-38AB-2")` (the stable 1.1.0 client has no
+`TYPE_FITNESS_MACHINE` constant). The app supports manual sync and an optional
+15-minute `WorkManager` auto-sync (network required, writes only — no Health
+Connect background-read permission).
 
 Phone setup: enable **Samsung Health → Settings → Health Connect** (Get started,
 allow data sharing) and **Settings → Health Connect → App permissions → Samsung

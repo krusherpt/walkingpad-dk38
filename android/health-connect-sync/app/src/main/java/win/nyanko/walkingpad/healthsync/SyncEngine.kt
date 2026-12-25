@@ -50,10 +50,10 @@ object SyncEngine {
         HealthPermission.getWritePermission(TotalCaloriesBurnedRecord::class),
     )
 
-    // Extended device type: Health Connect treats unsupported extended types as
-    // TYPE_UNKNOWN, so this is safe on older Health Connect builds.
+    // connect-client 1.1.0 does not expose the extended TYPE_FITNESS_MACHINE
+    // constant, so attribute the pad via manufacturer/model with TYPE_UNKNOWN.
     private val PAD_DEVICE = Device(
-        type = Device.TYPE_FITNESS_MACHINE,
+        type = Device.TYPE_UNKNOWN,
         manufacturer = "Lichico",
         model = "DK-38AB-2",
     )
