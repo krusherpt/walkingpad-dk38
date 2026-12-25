@@ -2,8 +2,10 @@ package win.nyanko.walkingpad.healthsync
 
 import android.os.Bundle
 import android.text.InputType
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -11,51 +13,36 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
-import androidx.health.connect.client.permission.HealthPermission
-import androidx.health.connect.client.records.DistanceRecord
-import androidx.health.connect.client.records.ExerciseSessionRecord
-import androidx.health.connect.client.records.Record
-import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
-import androidx.health.connect.client.records.metadata.Device
-import androidx.health.connect.client.records.metadata.Metadata
-import androidx.health.connect.client.units.Energy
-import androidx.health.connect.client.units.Length
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
-import java.time.OffsetDateTime
 
 /**
- * Pulls completed walking sessions from walkingpad-dk38's HTTP bridge and
- * writes them to Android Health Connect, which Samsung Health synchronises
- * with in both directions.
+ * Foreground UI for the walkingpad-dk38 -> Health Connect -> Samsung Health sync.
+ *
+ * The actual record construction/upsert lives in SyncEngine so the periodic
+ * WorkManager worker and the manual Sync button behave identically.
  */
 class MainActivity : ComponentActivity() {
-    private val prefs by lazy { getSharedPreferences("walkingpad_sync", MODE_PRIVATE) }
+    private val prefs by lazy {
+        getSharedPreferences(SyncEngine.PREFS_NAME, MODE_PRIVATE)
+    }
 
-    private val writePermissions = setOf(
-        HealthPermission.getWritePermission(ExerciseSessionRecord::class),
-        HealthPermission.getWritePermission(DistanceRecord::class),
-        HealthPermission.getWritePermission(TotalCaloriesBurnedRecord::class),
-    )
+    private val writePermissions get() = SyncEngine.writePermissions
 
     private var healthClient: HealthConnectClient? = null
     private lateinit var urlEdit: EditText
     private lateinit var tokenEdit: EditText
     private lateinit var statusView: TextView
+    private lateinit var lastSyncView: TextView
     private lateinit var syncButton: Button
     private lateinit var grantButton: Button
+    private lateinit var autoSyncCheck: CheckBox
 
     private val requestPermissions =
         registerForActivityResult(PermissionController.createRequestPermissionResultContract()) { granted ->
             if (granted.containsAll(writePermissions)) {
-                setStatus("Health Connect permissions granted. Tap Sync now.")
+                setStatus("Health Connect permissions granted. Tap Sync now or wait for auto-sync.")
+                if (autoSyncCheck.isChecked) SyncScheduler.schedule(this)
             } else {
                 setStatus("Health Connect permissions were not all granted.")
             }
@@ -67,16 +54,19 @@ class MainActivity : ComponentActivity() {
         urlEdit = EditText(this).apply {
             hint = "http://192.168.1.29:8787"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setText(prefs.getString("url", "http://192.168.1.29:8787"))
+            setText(prefs.getString(SyncEngine.KEY_URL, "http://192.168.1.29:8787"))
         }
         tokenEdit = EditText(this).apply {
             hint = "bearer token from ~/.config/walkingpad-dk38/bridge-token"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-            setText(prefs.getString("token", ""))
+            setText(prefs.getString(SyncEngine.KEY_TOKEN, ""))
         }
         statusView = TextView(this).apply {
             textSize = 15f
             setPadding(0, 24, 0, 24)
+        }
+        lastSyncView = TextView(this).apply {
+            textSize = 13f
         }
         grantButton = Button(this).apply {
             text = "Grant Health Connect access"
@@ -86,12 +76,26 @@ class MainActivity : ComponentActivity() {
             text = "Sync sessions to Health Connect"
             setOnClickListener { syncNow() }
         }
+        autoSyncCheck = CheckBox(this).apply {
+            text = "Auto-sync every 15 min"
+            isChecked = prefs.getBoolean(SyncEngine.KEY_AUTO_SYNC, true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean(SyncEngine.KEY_AUTO_SYNC, checked).apply()
+                if (checked) {
+                    SyncScheduler.schedule(this@MainActivity)
+                    setStatus("Auto-sync enabled (runs when network is available).")
+                } else {
+                    SyncScheduler.cancel(this@MainActivity)
+                    setStatus("Auto-sync disabled.")
+                }
+            }
+        }
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 64, 48, 64)
         }
-        fun add(view: android.view.View) {
+        fun add(view: View) {
             layout.addView(
                 view,
                 LinearLayout.LayoutParams(
@@ -116,12 +120,16 @@ class MainActivity : ComponentActivity() {
         })
         add(tokenEdit)
         add(grantButton)
+        add(autoSyncCheck)
         add(syncButton)
         add(statusView)
+        add(lastSyncView)
         add(TextView(this).apply {
-            text = "Setup: in Samsung Health enable Settings → Health Connect sync. " +
-                "This app only writes completed walking sessions (exercise, distance, calories) " +
-                "with stable client record ids, so re-syncing updates instead of duplicating."
+            text = "Setup: in Samsung Health enable Settings → Health Connect → App permissions → " +
+                "Samsung Health and allow exercise, distance and calories, then turn on Sync with " +
+                "Samsung Cloud. This app only writes completed walking sessions (exercise, distance, " +
+                "calories) to Health Connect; Samsung Health retrieves them when opened or refreshed. " +
+                "Stable client record ids + versions prevent duplicate records on re-sync."
             textSize = 13f
         })
 
@@ -140,7 +148,26 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (healthClient != null) {
-            setStatus("Ready. Tap Sync now after granting Health Connect access.")
+            setStatus("Ready. Grant access, then tap Sync now or enable auto-sync.")
+        }
+        updateLastSyncView()
+        if (autoSyncCheck.isChecked && !prefs.getString(SyncEngine.KEY_TOKEN, "").isNullOrBlank()) {
+            SyncScheduler.schedule(this)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateLastSyncView()
+    }
+
+    private fun updateLastSyncView() {
+        val last = prefs.getString(SyncEngine.KEY_LAST_SYNC, "").orEmpty()
+        val ms = prefs.getLong(SyncEngine.KEY_LAST_SYNC_MS, 0L)
+        lastSyncView.text = if (last.isBlank()) {
+            "Last sync: never"
+        } else {
+            "Last sync: $last" + if (ms > 0L) " (${android.text.format.DateFormat.format("MMM d, HH:mm", ms)})" else ""
         }
     }
 
@@ -158,6 +185,7 @@ class MainActivity : ComponentActivity() {
             val granted = client.permissionController.getGrantedPermissions()
             if (granted.containsAll(writePermissions)) {
                 setStatus("Health Connect permissions already granted.")
+                if (autoSyncCheck.isChecked) SyncScheduler.schedule(this@MainActivity)
             } else {
                 requestPermissions.launch(writePermissions)
             }
@@ -176,7 +204,10 @@ class MainActivity : ComponentActivity() {
             setStatus("Enter the desktop bridge URL and bearer token first.")
             return
         }
-        prefs.edit().putString("url", url).putString("token", token).apply()
+        prefs.edit()
+            .putString(SyncEngine.KEY_URL, url)
+            .putString(SyncEngine.KEY_TOKEN, token)
+            .apply()
 
         lifecycleScope.launch {
             try {
@@ -186,104 +217,33 @@ class MainActivity : ComponentActivity() {
                     requestPermissions.launch(writePermissions)
                     return@launch
                 }
-                setStatus("Fetching sessions…")
-                val sessions = withContext(Dispatchers.IO) { fetchSessions(url, token) }
-                var synced = 0
-                var skipped = 0
-                for (i in 0 until sessions.length()) {
-                    val session = sessions.optJSONObject(i) ?: continue
-                    if (syncSession(client, session)) synced++ else skipped++
-                }
+                syncButton.isEnabled = false
+                setStatus("Fetching sessions and writing to Health Connect…")
+                val result = SyncEngine.sync(this@MainActivity, url, token)
+                val summary = SyncEngine.summary(result)
+                prefs.edit()
+                    .putString(SyncEngine.KEY_LAST_SYNC, summary)
+                    .putLong(SyncEngine.KEY_LAST_SYNC_MS, System.currentTimeMillis())
+                    .apply()
+                updateLastSyncView()
                 setStatus(
-                    "Synced $synced sessions to Health Connect" +
-                        (if (skipped > 0) " ($skipped skipped)" else "") +
-                        ". Open Samsung Health home / pull to refresh to see them.",
+                    "$summary. Open Samsung Health home / pull to refresh to see them.",
                 )
+                if (autoSyncCheck.isChecked) SyncScheduler.schedule(this@MainActivity)
+            } catch (e: SecurityException) {
+                setStatus("Health Connect permissions missing; grant access and try again.")
+                requestPermissions.launch(writePermissions)
             } catch (e: Exception) {
-                setStatus("Sync failed: ${e.message ?: e.javaClass.simpleName}")
+                val message = "Sync failed: ${e.message ?: e.javaClass.simpleName}"
+                prefs.edit()
+                    .putString(SyncEngine.KEY_LAST_SYNC, message)
+                    .putLong(SyncEngine.KEY_LAST_SYNC_MS, System.currentTimeMillis())
+                    .apply()
+                updateLastSyncView()
+                setStatus(message)
+            } finally {
+                syncButton.isEnabled = true
             }
-        }
-    }
-
-    private suspend fun syncSession(client: HealthConnectClient, session: JSONObject): Boolean {
-        val id = session.optString("id").trim()
-        if (id.isEmpty()) return false
-        val started = runCatching { OffsetDateTime.parse(session.getString("started_at")) }.getOrNull()
-            ?: return false
-        val ended = runCatching { OffsetDateTime.parse(session.getString("ended_at")) }.getOrNull()
-            ?: return false
-        if (!ended.isAfter(started)) return false
-
-        val distanceM = session.optDouble("distance_m", 0.0)
-        val kcal = session.optDouble("energy_kcal", 0.0)
-        val activity = session.optString("activity", "walking").ifBlank { "walking" }
-        val profile = session.optString("profile_id", "default")
-        val notes = buildString {
-            append("Walking pad")
-            if (activity.isNotBlank()) append(" · $activity")
-            if (profile.isNotBlank() && profile != "default") append(" · profile $profile")
-            val userNotes = session.optString("notes", "").trim()
-            if (userNotes.isNotEmpty()) append("\n$userNotes")
-        }
-        val version = System.currentTimeMillis()
-        fun metadata(suffix: String): Metadata = Metadata.activelyRecorded(
-            device = Device(type = Device.TYPE_PHONE),
-            clientRecordId = "wp-$suffix-$id",
-            clientRecordVersion = version,
-        )
-
-        val records = mutableListOf<Record>()
-        records += ExerciseSessionRecord(
-            metadata = metadata("ex"),
-            startTime = started.toInstant(),
-            startZoneOffset = started.offset,
-            endTime = ended.toInstant(),
-            endZoneOffset = ended.offset,
-            exerciseType = ExerciseSessionRecord.EXERCISE_TYPE_WALKING,
-            title = "Walking pad",
-            notes = notes,
-        )
-        if (distanceM > 0.0) {
-            records += DistanceRecord(
-                metadata = metadata("dist"),
-                startTime = started.toInstant(),
-                startZoneOffset = started.offset,
-                endTime = ended.toInstant(),
-                endZoneOffset = ended.offset,
-                distance = Length.meters(distanceM),
-            )
-        }
-        if (kcal > 0.0) {
-            records += TotalCaloriesBurnedRecord(
-                metadata = metadata("cal"),
-                startTime = started.toInstant(),
-                startZoneOffset = started.offset,
-                endTime = ended.toInstant(),
-                endZoneOffset = ended.offset,
-                energy = Energy.kilocalories(kcal),
-            )
-        }
-        client.insertRecords(records)
-        return true
-    }
-
-    private fun fetchSessions(baseUrl: String, token: String): JSONArray {
-        val connection = URL("$baseUrl/sessions").openConnection() as HttpURLConnection
-        connection.requestMethod = "GET"
-        connection.connectTimeout = 5_000
-        connection.readTimeout = 10_000
-        connection.setRequestProperty("Authorization", "Bearer $token")
-        connection.setRequestProperty("Accept", "application/json")
-        try {
-            val code = connection.responseCode
-            if (code != 200) {
-                val errorBody = connection.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-                throw IOException("HTTP $code: $errorBody")
-            }
-            val body = connection.inputStream.bufferedReader().use { it.readText() }
-            return JSONObject(body).optJSONArray("sessions") ?: JSONArray()
-        } finally {
-            connection.disconnect()
         }
     }
 }

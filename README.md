@@ -298,16 +298,25 @@ retrieves them ([Samsung Developer](https://developer.samsung.com/health/blog/en
 - `TotalCaloriesBurnedRecord`
 
 Records use deterministic `clientRecordId`s (`wp-ex-<id>`, `wp-dist-<id>`,
-`wp-cal-<id>`) and a fresh version so re-sync updates instead of duplicating.
-Enable **Samsung Health → Settings → Health Connect** on the phone, build and
-install the companion app, enter the desktop bridge URL
-(`http://192.168.1.29:8787`) and the token from
-`~/.config/walkingpad-dk38/bridge-token`, grant Health Connect write
-permissions, and tap **Sync**. See
+`wp-cal-<id>`) and a fresh `clientRecordVersion` per sync so `insertRecords`
+upserts instead of duplicating (Health Connect only overwrites when the version
+is higher). Metadata uses `activelyRecorded` with
+`Device(TYPE_FITNESS_MACHINE, "Lichico", "DK-38AB-2")`. The app supports manual
+sync and an optional 15-minute `WorkManager` auto-sync (network required, writes
+only — no Health Connect background-read permission).
+
+Phone setup: enable **Samsung Health → Settings → Health Connect** (Get started,
+allow data sharing) and **Settings → Health Connect → App permissions → Samsung
+Health** (exercise/distance/calories), turn on **Settings → Sync with Samsung
+Cloud**, install the companion app, enter `http://192.168.1.29:8787` and the
+token from `~/.config/walkingpad-dk38/bridge-token`, grant Health Connect write
+permissions, and tap **Sync**. Open Samsung Health home and pull to refresh to
+retrieve the new Health Connect records. See
 [`android/health-connect-sync/README.md`](android/health-connect-sync/README.md)
-for build/setup details. The Android APK is built by GitHub Actions CI
-(`walkingpad-health-sync-debug` artifact); the desktop `/sessions` endpoint it
-consumes is tested.
+for build/setup details and the Health Connect research notes (upsert rules,
+metadata, Samsung sync timing, Wear OS limitation). The Android APK is built by
+GitHub Actions CI (`walkingpad-health-sync-debug` artifact); the desktop
+`/sessions` endpoint it consumes is tested.
 
 ## systemd user unit (headless)
 

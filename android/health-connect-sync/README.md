@@ -23,13 +23,23 @@ For each completed session returned by the desktop bridge:
 
 | Health Connect record | Fields |
 | --- | --- |
-| `ExerciseSessionRecord` | start/end, `EXERCISE_TYPE_WALKING`, title `Walking pad`, notes (activity, profile, user notes) |
-| `DistanceRecord` | session distance in meters |
-| `TotalCaloriesBurnedRecord` | session energy in kilocalories |
+| `ExerciseSessionRecord` | start/end, exercise type (`WALKING` for walking; `RUNNING`/`HIKING`/`OTHER_WORKOUT` mapped from the session activity), title `Walking pad`, notes (activity, profile, user notes) |
+| `DistanceRecord` | session distance in meters (omitted when zero) |
+| `TotalCaloriesBurnedRecord` | session energy in kilocalories (omitted when zero) |
 
 Each record has a deterministic `clientRecordId` derived from the session id
-(`wp-ex-<id>`, `wp-dist-<id>`, `wp-cal-<id>`) and a fresh `clientRecordVersion`,
-so re-syncing the same session updates/upserts instead of creating duplicates.
+(`wp-ex-<id>`, `wp-dist-<id>`, `wp-cal-<id>`) and `clientRecordVersion =
+System.currentTimeMillis()` at sync time. Health Connect `insertRecords`
+upserts by `clientRecordId`: a higher version overwrites, a lower/equal version
+is ignored. Using a fresh timestamp means re-sync is idempotent (no duplicates)
+and edits to activity/notes in the desktop GUI are picked up on the next sync.
+
+Metadata uses `Metadata.activelyRecorded` (the user started the pad session)
+and `Device(type = TYPE_FITNESS_MACHINE, manufacturer = "Lichico", model =
+"DK-38AB-2")`. `TYPE_FITNESS_MACHINE` is an extended device type; Health
+Connect treats it as `TYPE_UNKNOWN` if the extended-device feature is not
+available, so it is safe on older builds.
+
 The app only requests write permissions for these three types; it does not read
 your health data.
 
@@ -85,9 +95,71 @@ Health Connect sync because it only reads `/sessions`.
 - Only **completed** sessions are synced; the in-progress session is available
   at `/activity` and in `/sessions` under `active`, but is not written until it
   finishes.
-- This app is a manual-sync client. For automatic background sync add a
-  `WorkManager` periodic worker; Health Connect write permissions and network
-  access still apply.
-- If Samsung Health does not show a synced session, check: Health Connect →
-  Data and access → Samsung Health has read permissions; Samsung Health → Sync
-  with Samsung Cloud; and reopen/pull-to-refresh Samsung Health.
+- Auto-sync uses a `WorkManager` `CoroutineWorker` with a 15-minute periodic
+  interval (the WorkManager minimum) and a connected-network constraint. It
+  only writes to Health Connect; it does not read Health Connect data, so the
+  foreground-only read restriction and `READ_HEALTH_DATA_IN_BACKGROUND`
+  permission do not apply. WorkManager is the mechanism Android's Health
+  Connect workout guide recommends for deferred workout writes/sync.
+- Health Connect is available on Android 8+ (SDK 28); on Android 14+ it is a
+  system module, on Android 13 and lower the Health Connect app from Play
+  Store is required. Health Connect is not supported on Wear OS: the phone
+  companion is the bridge; Samsung Health on the phone then syncs with the
+  Galaxy Watch through Samsung's own pipeline.
+- Samsung Health's **activity tracker** data (e.g. phone step count) is not
+  synchronised to Health Connect, but its **exercise tracker** data is:
+  exercise session, distance, calories, heart rate, speed, power and VO2max.
+  Our app writes the first three, matching Samsung's mapping.
+- If Samsung Health does not show a synced session, check:
+  1. **Samsung Health → Settings → Health Connect → App permissions →
+     Samsung Health** has exercise/distance/calories allowed. (If you grant
+     permissions via Android Settings → Health Connect instead, launch Samsung
+     Health afterwards.)
+  2. **Samsung Health → Settings → Sync with Samsung Cloud** is on and you
+     have tapped **Sync now**.
+  3. Reopen Samsung Health or pull down on its home screen; Samsung Health
+     retrieves new Health Connect data when it refreshes, not by push.
+  4. In Health Connect → Data and access → browse exercise/distance/calories
+     to confirm the records exist from **WalkingPad Health Sync**.
+- The desktop bridge does not need `--allow-control` for Health Connect sync;
+  it only reads `GET /sessions`.
+
+## Research notes (Health Connect + Samsung Health)
+
+Sources checked (2026-12-25):
+
+- [Samsung Developer: Health Connect FAQ](https://developer.samsung.com/health/health-connect-faq.html)
+  — Samsung Health synchronises with Health Connect since 6.22.5 (October
+  2022); data permission must be granted in Health Connect; Galaxy Watch data
+  reaches Health Connect indirectly via Samsung Health on the phone; Health
+  Connect is not supported on Wear OS.
+- [Samsung Developer: Accessing Samsung Health Data through Health Connect](https://developer.samsung.com/health/blog/en/accessing-samsung-health-data-through-health-connect)
+  — bidirectional sync; enable **Settings → Health Connect → Get started** and
+  grant read/write permissions; new/updated Health Connect data is retrieved by
+  Samsung Health; sync timing: watch reconnects, Samsung Health home opened,
+  or pull-to-refresh; **Settings → Sync with Samsung Cloud** must be on; maps
+  Samsung exercise session/distance/calories to the three Health Connect record
+  types used here; notes that Samsung Health activity-tracker data is not
+  synced to Health Connect.
+- [Android Developers: Write data](https://developer.android.com/health-and-fitness/health-connect/write-data)
+  — `insertRecords` upserts by `clientRecordId`; overwrite happens only when
+  `clientRecordVersion` is higher; don't write zero distance/calories; time
+  zone offsets; metadata attribution.
+- [Android Developers: Health Connect metadata](https://developer.android.com/health-and-fitness/health-connect/metadata)
+  — recording methods (`activelyRecorded` vs `autoRecorded` vs `manualEntry`),
+  device type/manufacturer/model, extended device types and
+  `TYPE_FITNESS_MACHINE`.
+- [Android Developers: Workout experiences](https://developer.android.com/health-and-fitness/health-connect/experiences/workouts)
+  — `ExerciseSessionRecord` fields, associated data types, and WorkManager for
+  deferred writes/syncing.
+- [Android Developers: Read data](https://developer.android.com/health-and-fitness/health-connect/read-data)
+  — foreground vs background reads; `READ_HEALTH_DATA_IN_BACKGROUND` is only
+  needed for background reads.
+- [Android Developers: Data types](https://developer.android.com/health-and-fitness/health-connect/data-types)
+  — exact permissions `WRITE_EXERCISE`, `WRITE_DISTANCE`,
+  `WRITE_TOTAL_CALORIES_BURNED` and mandatory fields for each record type.
+
+Open items on hardware: the app builds in CI but has not been exercised on a
+Samsung phone/Health Connect instance from this workstation (the only attached
+adb device is a Nexus 4). Manual and periodic sync, permission prompts, and
+Samsung Health retrieval still need a phone smoke test.
