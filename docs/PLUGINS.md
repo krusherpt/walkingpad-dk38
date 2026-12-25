@@ -74,7 +74,7 @@ On change and every 5 s (heartbeat):
 - `*_kmh` / `*_m` / `*_km` fields are the canonical SI values; `speed_mph`, `distance_mi`, `today_distance_mi`, `target_speed_mph` and `speed_range_mph` are the same values rounded for imperial display (the GUI/tray/Discord default).
 - `today_distance_m` / `today_elapsed_s` are today's persisted totals (completed
   sessions in `~/.local/share/walkingpad-dk38/sessions.jsonl` plus the active
-  session's observed distance/time).
+  session persisted in `active.json`, attributed to its last observation day).
 - `control_ready` is `true` when connected and belt control is enabled for this
   run (`--control` in headless mode, or the GUI). In the GUI the vendor link is
   engaged lazily on the first control command; on the tested ESLinker pad that

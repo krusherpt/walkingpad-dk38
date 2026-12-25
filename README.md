@@ -292,13 +292,17 @@ Completed sessions are appended to
 {"started_at":"2026-12-25T12:02:28+01:00","ended_at":"2026-12-25T12:17:00+01:00","elapsed_s":872,"distance_m":775,"energy_kcal":50,"avg_speed_kmh":3.2,"max_speed_kmh":3.2}
 ```
 
-A session ends when the pad resets its counters (including when the vendor
-handshake resets the pad) or the BLE link stays disconnected for about 5 s;
-the active session is also flushed on shutdown. Only deltas observed while
-connected are counted, so restarting the tracker mid-walk does not duplicate
-earlier distance. Today's totals (completed + active) are exposed in the GUI
-header and in plugin `state` messages as `today_distance_m` / `today_elapsed_s`.
-Energy in vendor-control mode is an estimate (`0.018 × km/h × seconds`).
+Sessions use the pad's cumulative FTMS counters (`elapsed_s`, distance, energy),
+so joining a walk mid-session still records the full belt session. The active
+session is persisted atomically to `active.json` every 5 s and on shutdown;
+after a tracker restart it resumes the same session without losing or
+duplicating distance. A session is appended once to `sessions.jsonl` when the
+pad resets its counters (including when the vendor handshake resets the pad) or
+the BLE link stays disconnected for about 5 s. A persisted session finalized on
+a later day keeps its last observation time for day attribution. Today's totals
+(completed + active) are exposed in the GUI header and in plugin `state`
+messages as `today_distance_m` / `today_elapsed_s`. Energy in vendor-control
+mode is an estimate (`0.018 × km/h × seconds`).
 The GUI, tray, Discord activity, headless log and control messages display
 imperial units (mph, miles, min/mi); the JSONL file keeps canonical SI fields.
 
