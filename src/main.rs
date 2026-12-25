@@ -190,10 +190,10 @@ fn main() -> Result<()> {
             drop(st);
             0
         });
-        shutdown_ble(&rt, &tx, &state);
         if let Some(host) = plugin_host.as_mut() {
             host.stop();
         }
+        shutdown_ble(&rt, &tx, &state);
         rt.shutdown_background();
         if code != 0 {
             std::process::exit(code);
@@ -236,13 +236,13 @@ fn main() -> Result<()> {
                 } => {}
             }
         });
+        if let Some(host) = plugin_host.as_mut() {
+            host.stop();
+        }
         if let Some(history) = history {
             history.stop_and_flush(&rt);
         }
         shutdown_ble(&rt, &tx, &state);
-        if let Some(host) = plugin_host.as_mut() {
-            host.stop();
-        }
         rt.shutdown_background();
         return Ok(());
     }
@@ -272,13 +272,13 @@ fn main() -> Result<()> {
         }),
     );
 
+    if let Some(host) = plugin_host.as_mut() {
+        host.stop();
+    }
     if let Some(history) = history {
         history.stop_and_flush(&rt);
     }
     shutdown_ble(&rt, &tx, &state);
-    if let Some(host) = plugin_host.as_mut() {
-        host.stop();
-    }
     rt.shutdown_background();
     result.map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
     Ok(())

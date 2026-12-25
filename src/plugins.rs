@@ -293,7 +293,7 @@ fn manager(
                     Ok(None) => {}
                     Err(e) => p.mark_dead(format!("wait failed: {e}")),
                 }
-            } else if p.restarts < MAX_RESTARTS {
+            } else if p.restarts < MAX_RESTARTS && !shutdown.load(Ordering::SeqCst) {
                 let delay = match p.restarts {
                     0 => Duration::from_secs(2),
                     1 => Duration::from_secs(5),

@@ -238,12 +238,16 @@ While live the activity shows:
 
 See [docs/PLUGINS.md](docs/PLUGINS.md). The bundled example
 `examples/plugins/http-bridge/` exposes the latest state at
-`http://<host>:8787/activity` (read-only by default, `--allow-control` to also
-forward commands). Point a Wear OS / Galaxy Watch app at that URL on the same
-Wi-Fi network, or write a custom plugin for your preferred watch transport.
-State messages keep the canonical SI fields (`speed_kmh`, `distance_m`, ...)
-and include imperial fields (`speed_mph`, `distance_mi`, `today_distance_mi`,
-`target_speed_mph`, `speed_range_mph`).
+`http://127.0.0.1:8787/activity` by default (loopback, read-only). For a Wear OS
+/ Galaxy Watch app on the same Wi-Fi, bind `--host 0.0.0.0` **with a token**
+(`--token-file` or `WALKINGPAD_BRIDGE_TOKEN`; non-loopback binds without a token
+are refused) and send `Authorization: Bearer <token>` from the watch; add
+`--allow-control` only if the watch should be able to start/pause/stop, and the
+host must also be in a control-enabled mode (`control_ready`). See
+[docs/PLUGINS.md](docs/PLUGINS.md) for the setup commands. State messages keep
+the canonical SI fields (`speed_kmh`, `distance_m`, ...) and include imperial
+fields (`speed_mph`, `distance_mi`, `today_distance_mi`, `target_speed_mph`,
+`speed_range_mph`).
 
 ## systemd user unit (headless)
 

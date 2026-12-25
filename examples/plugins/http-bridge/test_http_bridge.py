@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Integration tests for the HTTP bridge example plugin (stdlib only)."""
+
+from __future__ import annotations
+
+import json
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+BRIDGE = Path(__file__).with_name("http_bridge.py")
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class Bridge:
+    def __init__(self, *extra: str) -> None:
+        self.port = free_port()
+        self.proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(BRIDGE),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(self.port),
+                *extra,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        self.base = f"http://127.0.0.1:{self.port}"
+        self._wait_ready()
+
+    def _wait_ready(self) -> None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise AssertionError(f"bridge exited: {self.proc.stderr.read()}")
+            try:
+                self.request("GET", "/")
+                return
+            except urllib.error.HTTPError:
+                return  # any HTTP answer means the server is up (e.g. 401)
+            except OSError:
+                time.sleep(0.02)
+        raise AssertionError("bridge did not start in time")
+
+    def request(
+        self, method: str, path: str, body: object | None = None, headers: dict | None = None
+    ) -> tuple[int, dict]:
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(
+            self.base + path,
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json", **(headers or {})},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            try:
+                payload = json.loads(exc.read())
+            finally:
+                exc.close()
+            return exc.code, payload
+
+    def send_host(self, msg: dict) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+
+    def read_command(self, timeout: float = 2.0) -> dict:
+        assert self.proc.stdout is not None
+        ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
+        if not ready:
+            raise AssertionError("no command line from bridge")
+        return json.loads(self.proc.stdout.readline())
+
+    def close(self) -> int:
+        if self.proc.stdin and not self.proc.stdin.closed:
+            self.proc.stdin.close()
+        try:
+            return self.proc.wait(timeout=3)
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            for stream in (self.proc.stdout, self.proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+
+class HttpBridgeTests(unittest.TestCase):
+    def test_loopback_read_only_and_clean_shutdown(self) -> None:
+        bridge = Bridge()
+        try:
+            state = {
+                "type": "state",
+                "connected": True,
+                "control_ready": False,
+                "speed_mph": 2.0,
+                "distance_mi": 0.71,
+            }
+            bridge.send_host(state)
+            # Give stdin_loop a moment to store the state.
+            deadline = time.monotonic() + 2.0
+            while True:
+                code, body = bridge.request("GET", "/activity")
+                if code == 200 and body.get("speed_mph") == 2.0:
+                    break
+                if time.monotonic() > deadline:
+                    self.fail(f"state not served: {code} {body}")
+                time.sleep(0.02)
+            self.assertEqual(body["distance_mi"], 0.71)
+
+            code, body = bridge.request("POST", "/command", {"cmd": "stop"})
+            self.assertEqual(code, 403)
+            self.assertIn("control disabled", body["error"])
+
+            code, _ = bridge.request("GET", "/missing")
+            self.assertEqual(code, 404)
+            self.assertEqual(bridge.close(), 0)
+        finally:
+            bridge.close()
+
+    def test_token_auth_control_and_mph_conversion(self) -> None:
+        token = "test-secret-token-123"
+        bridge = Bridge("--token", token, "--allow-control")
+        try:
+            code, _ = bridge.request("GET", "/activity")
+            self.assertEqual(code, 401)
+            code, _ = bridge.request(
+                "GET", "/activity", headers={"Authorization": "Bearer wrong"}
+            )
+            self.assertEqual(code, 401)
+
+            auth = {"Authorization": f"Bearer {token}"}
+            code, body = bridge.request("GET", "/", headers=auth)
+            self.assertEqual(code, 200)
+            self.assertTrue(body["auth_required"])
+            self.assertTrue(body["control_enabled"])
+
+            # X-Auth-Token is accepted too.
+            code, _ = bridge.request("GET", "/activity", headers={"X-Auth-Token": token})
+            self.assertEqual(code, 200)
+
+            # Control needs host readiness, not just bridge --allow-control.
+            code, body = bridge.request("POST", "/command", {"cmd": "pause"}, auth)
+            self.assertEqual(code, 409)
+            self.assertIn("not ready", body["error"])
+
+            bridge.send_host({"type": "state", "connected": True, "control_ready": True})
+            deadline = time.monotonic() + 2.0
+            while True:
+                code, _ = bridge.request("POST", "/command", {"cmd": "pause"}, auth)
+                if code == 202:
+                    break
+                if time.monotonic() > deadline:
+                    self.fail(f"control never became ready: {code}")
+                time.sleep(0.02)
+            self.assertEqual(bridge.read_command(), {"cmd": "pause"})
+
+            # set_speed accepts mph and forwards km/h to the host protocol.
+            code, body = bridge.request(
+                "POST", "/command", {"cmd": "set_speed", "mph": 2.0}, auth
+            )
+            self.assertEqual(code, 202)
+            self.assertEqual(body["forwarded"], {"cmd": "set_speed", "kmh": 3.219})
+            self.assertEqual(bridge.read_command(), {"cmd": "set_speed", "kmh": 3.219})
+
+            code, body = bridge.request(
+                "POST", "/command", {"cmd": "set_speed", "kmh": "fast"}, auth
+            )
+            self.assertEqual(code, 400)
+            code, body = bridge.request("POST", "/command", {"cmd": "launch"}, auth)
+            self.assertEqual(code, 400)
+            code, _ = bridge.request("POST", "/command", {"cmd": "stop"})
+            self.assertEqual(code, 401)
+        finally:
+            bridge.close()
+
+    def test_non_loopback_bind_requires_token(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(BRIDGE),
+                "--host",
+                "0.0.0.0",
+                "--port",
+                str(free_port()),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("token", proc.stderr.lower())
+
+    def test_token_file(self) -> None:
+        with tempfile.NamedTemporaryFile("w", suffix=".token", delete=False) as handle:
+            handle.write("file-token-456\n")
+            token_path = handle.name
+        bridge = Bridge("--token-file", token_path)
+        try:
+            code, _ = bridge.request("GET", "/activity")
+            self.assertEqual(code, 401)
+            code, _ = bridge.request(
+                "GET", "/activity", headers={"Authorization": "Bearer file-token-456"}
+            )
+            self.assertEqual(code, 200)
+        finally:
+            Path(token_path).unlink(missing_ok=True)
+            bridge.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

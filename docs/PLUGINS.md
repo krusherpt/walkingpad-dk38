@@ -111,22 +111,53 @@ the latest state snapshot over HTTP so a watch (or phone) on the same network
 can poll it:
 
 ```sh
+# Local read-only bridge (default: binds 127.0.0.1, no auth needed):
 ./target/release/walkingpad-dk38 --plugin-dir examples/plugins
-curl http://<desktop-ip>:8787/activity
+curl http://127.0.0.1:8787/activity
+
+# LAN bridge for a watch/phone: create a token and bind all interfaces.
+mkdir -p ~/.config/walkingpad-dk38
+openssl rand -hex 24 > ~/.config/walkingpad-dk38/bridge-token
+chmod 600 ~/.config/walkingpad-dk38/bridge-token
+python3 examples/plugins/http-bridge/http_bridge.py \
+  --host 0.0.0.0 --port 8787 \
+  --token-file ~/.config/walkingpad-dk38/bridge-token
+curl -H "Authorization: Bearer $(cat ~/.config/walkingpad-dk38/bridge-token)" \
+  http://<desktop-ip>:8787/activity
 ```
+
+Security defaults:
+
+- The bridge binds loopback (`127.0.0.1`) by default.
+- A non-loopback bind (`--host 0.0.0.0`) is refused unless a token is supplied
+  via `--token`, `--token-file` or `WALKINGPAD_BRIDGE_TOKEN` (or `--insecure`
+  is explicitly passed). When a token is set, every request needs
+  `Authorization: Bearer <token>` or `X-Auth-Token: <token>`.
+- Request bodies are limited to 64 KiB; `set_speed` accepts `kmh` or `mph`
+  (validated 0.1–10 km/h) and forwards canonical `kmh` to the host.
+- `POST /command` is only available with `--allow-control`, and returns `409`
+  unless the host state reports `control_ready` (connected with belt control
+  enabled; the headless service is read-only by default).
 
 Endpoints:
 
-- `GET /activity` – latest JSON state (add `--allow-control` to the manifest
-  command to also enable `POST /command`).
-- `POST /command` (only with `--allow-control`) – forward `{"cmd":"pause"}`,
-  `{"cmd":"set_speed","kmh":3.0}`, etc. to the host.
+- `GET /activity` – latest JSON state.
+- `POST /command` (only with `--allow-control` and host `control_ready`) –
+  forward `{"cmd":"pause"}`, `{"cmd":"set_speed","kmh":3.0}` (or `"mph":2.0`),
+  etc. to the host.
 
 For a Galaxy Watch (Wear OS) app, point a tiny HTTP client at
 `http://<desktop-lan-ip>:8787/activity` every few seconds (Wear OS supports
 `HttpURLConnection`/OkHttp over Wi-Fi; the watch and PC must be on the same
-network). A future plugin can replace the HTTP bridge with a direct Bluetooth
-or phone-bridge transport - the host treats all plugins identically.
+network) and send the bearer token header. A future plugin can replace the HTTP
+bridge with a direct Bluetooth or phone-bridge transport - the host treats all
+plugins identically.
+
+Run the bridge integration tests with:
+
+```sh
+python3 -m unittest discover -s examples/plugins/http-bridge -p 'test_*.py'
+```
 
 ## Notes
 
