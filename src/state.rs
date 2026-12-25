@@ -88,6 +88,8 @@ impl Default for DiscordState {
 #[derive(Debug, Clone)]
 pub struct PadState {
     pub connection: ConnectionState,
+    /// Whether belt control is enabled for this run (telemetry-only otherwise).
+    pub control_allowed: bool,
     pub device: DeviceInfo,
     pub data: TreadmillData,
     pub last_notification: Option<Instant>,
@@ -115,6 +117,7 @@ impl Default for PadState {
     fn default() -> Self {
         Self {
             connection: ConnectionState::Disconnected,
+            control_allowed: true,
             device: DeviceInfo::default(),
             data: TreadmillData::default(),
             last_notification: None,

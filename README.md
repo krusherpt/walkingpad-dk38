@@ -1,3 +1,5 @@
+<img src="assets/logo.png" alt="WalkingPad DK-38 logo" width="144" align="right" />
+
 # WalkingPad DK-38 controller
 
 Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
@@ -7,7 +9,8 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 - Belt controls: Start/Resume, Pause, Stop, target speed
 - **Discord Rich Presence**: current speed, distance and session timer
 - External **plugin system** (example: HTTP bridge for a Samsung Galaxy Watch)
-- Single binary for Linux (egui GUI + `--headless` mode)
+- Single binary for Linux (egui GUI + `--headless` mode), custom window icon and a
+  **system tray** (show/hide, start/pause/stop, quit)
 
 ![WalkingPad DK-38 controller GUI](docs/screenshot.png)
 
@@ -125,10 +128,28 @@ cargo build --release
 | `--plugin-dir <path>` | `~/.config/walkingpad-dk38/plugins` | Directory of plugin manifests |
 | `--no-plugins` | off | Disable plugins |
 | `--no-auto-connect` | off | Wait for the GUI Connect button |
-| `--command <cmd>` | `WALKINGPAD_COMMAND` | One-shot control: `start`, `pause`, `stop`, `speed=3.2`, `speed=live`, then exit |
+| `--control` | off in `--headless` | Allow belt control in headless mode (engages on first command/plugin command) |
+| `--no-control` | off | Force read-only mode (telemetry + Discord only) |
+| `--command <cmd>` | `WALKINGPAD_COMMAND` | One-shot control (`start`, `pause`, `stop`, `speed=3.2`, `speed=live`), then exit |
 
 `--command speed=live` sends the speed the belt is already running at (a no-op
 target) which is useful for verifying control permission safely.
+
+**Control is opt-in for the long-running tracker.** The GUI starts with control
+allowed but on standby: it uses read-only FTMS telemetry until the first button
+press, then engages the vendor link. Headless mode is read-only by default
+(`--headless` = tracking + Discord activity only); pass `--control` to allow
+plugins/tray commands to drive the belt.
+
+### Tray, window icon and logo
+
+- `assets/logo.png` — project logo (used in this README).
+- `assets/icon.png` — 128×128 app/tray icon derived from the logo.
+- The GUI window uses `assets/icon.png` as its window icon and registers a
+  StatusNotifierItem tray icon on KDE/freedesktop desktops (`ksni`). Tray menu:
+  Show window, Hide window, Start / Resume, Pause, Stop, Quit. Closing the window
+  hides it to the tray; use **Quit** to actually exit. If no tray host is
+  available the app falls back to normal window-close behavior and logs a warning.
 
 ### Control protocol notes
 
@@ -150,6 +171,15 @@ over the vendor service `0xFFF0`:
 - Telemetry frames include `E0 ...` (speed) and `E1 ...` (incline); live
   distance, elapsed time and energy in this app still come from FTMS
   Treadmill Data (`2ACD`).
+
+**Important:** the vendor handshake puts the pad into app-control mode. On the
+tested unit FTMS telemetry stops and the belt stops / drops to its minimum
+speed until a speed target arrives. The GUI therefore engages the vendor link
+lazily on the first control action, and the default headless tracker is
+read-only (`--no-control` / no `--control`), so normal tracking and Discord
+activity never disturb a walking session. Once the vendor link is engaged,
+live speed keeps updating from the `0xE0` vendor frames; distance/elapsed remain
+at their last FTMS values for that connection.
 
 The pad's FTMS Control Point (`2AD9`) answered `0x05` (control not permitted)
 to `REQUEST_CONTROL` and `SET_TARGET_SPEED` on the tested unit, including

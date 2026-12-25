@@ -1,5 +1,7 @@
 //! egui controller GUI.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
@@ -31,6 +33,9 @@ pub struct App {
     slider_touched: bool,
     show_settings: bool,
     initialized: bool,
+    tray: Option<crate::tray::TrayHandle>,
+    tray_quit: Arc<AtomicBool>,
+    last_tray_key: String,
 }
 
 impl App {
@@ -45,6 +50,13 @@ impl App {
             let st = state.lock().unwrap();
             (st.discord.enabled, st.discord.client_id.clone(), st.target_speed)
         };
+        let tray_quit = Arc::new(AtomicBool::new(false));
+        let tray = crate::tray::start(
+            state.clone(),
+            tx.clone(),
+            cc.egui_ctx.clone(),
+            tray_quit.clone(),
+        );
         Self {
             state,
             tx,
@@ -55,6 +67,9 @@ impl App {
             slider_touched: false,
             show_settings: false,
             initialized: false,
+            tray,
+            tray_quit,
+            last_tray_key: String::new(),
         }
     }
 
@@ -66,6 +81,23 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let st = { self.state.lock().unwrap().clone() };
+
+        // Window close button hides to the tray; the tray's Quit item sets the flag.
+        let quit = self.tray_quit.load(Ordering::SeqCst);
+        if self.tray.is_some()
+            && !quit
+            && root_ui
+                .ctx()
+                .input(|i| i.viewport().close_requested())
+        {
+            root_ui
+                .ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            root_ui
+                .ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            root_ui.ctx().request_repaint();
+        }
 
         if !self.initialized {
             self.speed_slider = st.target_speed;
@@ -99,7 +131,7 @@ impl eframe::App for App {
             self.speed_slider = st.target_speed.clamp(min_speed, max_speed);
         }
         self.speed_slider = self.speed_slider.clamp(min_speed, max_speed);
-        let control_ready = connected && st.control_probed && (st.control_held || st.vendor_control);
+        let control_ready = connected && st.control_allowed;
 
         egui::Panel::top("header")
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(16, 12)))
@@ -278,14 +310,14 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Controls").strong().color(FG));
                             ui.separator();
-                            let (text, color) = if st.control_held {
+                            let (text, color) = if !st.control_allowed {
+                                ("Control: disabled (telemetry only)", MUTED)
+                            } else if st.control_held {
                                 ("Control: held", ACCENT)
-                            } else if control_ready {
+                            } else if st.vendor_control && st.control_probed {
                                 ("Control: vendor link ready (FFF1/FFF2)", ACCENT)
-                            } else if connected && !st.control_probed {
-                                ("Control: waiting for handshake…", WARN)
                             } else if connected {
-                                ("Control: requesting…", WARN)
+                                ("Control: standby (engages on first command)", BLUE)
                             } else {
                                 ("Control: not connected", MUTED)
                             };
@@ -517,6 +549,18 @@ impl eframe::App for App {
                 });
             });
 
+        if let Some(tray) = &self.tray {
+            let key = format!(
+                "{:?}|{:.1}|{:.2}",
+                st.connection,
+                st.data.speed_kmh(),
+                st.data.distance_km()
+            );
+            if key != self.last_tray_key {
+                let _ = tray.update(|_| {});
+                self.last_tray_key = key;
+            }
+        }
         root_ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
 }

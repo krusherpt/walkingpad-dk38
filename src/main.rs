@@ -3,6 +3,7 @@ mod discord;
 mod ftms;
 mod plugins;
 mod state;
+mod tray;
 mod ui;
 
 use std::path::PathBuf;
@@ -67,6 +68,14 @@ struct Cli {
     /// Disable external plugins
     #[arg(long)]
     no_plugins: bool,
+
+    /// Enable belt control in headless mode (GUI enables it by default)
+    #[arg(long)]
+    control: bool,
+
+    /// Disable belt control (telemetry + Discord tracking only)
+    #[arg(long, conflicts_with = "control")]
+    no_control: bool,
 }
 
 fn main() -> Result<()> {
@@ -84,9 +93,22 @@ fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(|| DEFAULT_DISCORD_CLIENT_ID.to_string());
 
+    let mut allow_control = if cli.no_control {
+        false
+    } else if cli.headless {
+        cli.control
+    } else {
+        true
+    };
+    if cli.command.is_some() {
+        allow_control = true;
+    }
+    let eager_control = cli.command.is_some();
+
     let state: SharedState = Arc::new(Mutex::new(PadState::default()));
     {
         let mut st = state.lock().unwrap();
+        st.control_allowed = allow_control;
         st.discord.enabled = !cli.no_discord;
         st.discord.client_id = client_id;
         st.discord.ipc_path = cli.ipc_path.as_ref().map(|p| p.to_string_lossy().to_string());
@@ -106,6 +128,8 @@ fn main() -> Result<()> {
         BleOptions {
             device: selector.clone(),
             auto_connect: !cli.no_auto_connect,
+            allow_control,
+            eager_control,
         },
     ));
     let _discord_thread = discord::spawn_thread(state.clone());
@@ -217,7 +241,8 @@ fn main() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([980.0, 760.0])
             .with_min_inner_size([820.0, 620.0])
-            .with_title("WalkingPad DK-38"),
+            .with_title("WalkingPad DK-38")
+            .with_icon(std::sync::Arc::new(app_icon())),
         ..Default::default()
     };
 
@@ -308,6 +333,18 @@ fn parse_command(text: &str) -> Result<ControlCommand> {
         Ok(ControlCommand::SetTargetSpeed(kmh))
     } else {
         bail!("unknown command `{text}` (use start, pause, stop, speed=<km/h>)")
+    }
+}
+
+fn app_icon() -> egui::IconData {
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .expect("decode app icon")
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    egui::IconData {
+        rgba: img.into_vec(),
+        width,
+        height,
     }
 }
 

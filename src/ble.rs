@@ -1,5 +1,6 @@
 //! BLE transport: scanning, connecting, notifications and FTMS control writes.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -45,6 +46,10 @@ pub struct BleOptions {
     /// Name prefix (`ESLinker`) or Bluetooth address (`3B:B9:37:C5:B3:65`).
     pub device: String,
     pub auto_connect: bool,
+    /// Allow control writes at all. When false the connection is read-only.
+    pub allow_control: bool,
+    /// Start the vendor handshake immediately on connect (used by `--command`).
+    pub eager_control: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +103,16 @@ pub async fn run(state: SharedState, mut cmd_rx: UnboundedReceiver<BleCommand>, 
         match connect(&state, &selector).await {
             Ok(conn) => {
                 attempts = 0;
-                connected_loop(&state, conn, &mut cmd_rx, &mut desired, &mut selector).await;
+                connected_loop(
+                    &state,
+                    conn,
+                    &mut cmd_rx,
+                    &mut desired,
+                    &mut selector,
+                    opts.allow_control,
+                    opts.eager_control,
+                )
+                .await;
             }
             Err(e) => {
                 attempts = attempts.saturating_add(1);
@@ -330,6 +344,8 @@ async fn connected_loop(
     cmd_rx: &mut UnboundedReceiver<BleCommand>,
     desired: &mut bool,
     selector: &mut String,
+    allow_control: bool,
+    eager_control: bool,
 ) {
     let Connected {
         peripheral,
@@ -396,13 +412,13 @@ async fn connected_loop(
     // The unlock is driven from the tick branch below rather than blocking the
     // loop so Treadmill Data notifications are processed immediately while the
     // ~4 s handshake runs.
-    let unlock_frame = if vendor_mode {
+    let unlock_frame = if vendor_mode || !allow_control {
         None
     } else {
         odm.as_ref()
             .and_then(|_| huawei_unlock_frame(name.as_deref().unwrap_or("")))
     };
-    if !vendor_mode && odm.is_some() && unlock_frame.is_none() {
+    if allow_control && !vendor_mode && odm.is_some() && unlock_frame.is_none() {
         state::push_event(
             state,
             format!(
@@ -410,7 +426,7 @@ async fn connected_loop(
                 name.as_deref().unwrap_or("")
             ),
         );
-    } else if !vendor_mode && unlock_frame.is_some() {
+    } else if allow_control && !vendor_mode && unlock_frame.is_some() {
         let suffix: String = name
             .as_deref()
             .unwrap_or("")
@@ -435,7 +451,15 @@ async fn connected_loop(
 
     // Vendor (FFF1/FFF2) control state.
     let mut vendor_unlocked = false;
-    let mut vendor_next_handshake = Instant::now() + Duration::from_millis(300);
+    // `Some(t)` schedules the next handshake attempt. None means control is
+    // disallowed or waiting for the first user command (lazy engagement).
+    let mut vendor_next_handshake: Option<Instant> =
+        if vendor_mode && allow_control && eager_control {
+            Some(Instant::now() + Duration::from_millis(300))
+        } else {
+            None
+        };
+    let mut pending_controls: VecDeque<ControlCommand> = VecDeque::new();
     let mut vendor_send_enabled = false;
     let mut vendor_user_halted = false;
     let mut vendor_last_keepalive = Instant::now() - Duration::from_secs(1);
@@ -443,14 +467,19 @@ async fn connected_loop(
     let mut zero_since: Option<Instant> = None;
 
     if vendor_mode {
-        handshake_stage = 3;
-        state::push_event(
-            state,
-            "ESLinker vendor control service found (FFF1/FFF2) — starting handshake",
-        );
-    } else if unlock_frame.is_none() {
+        if allow_control && eager_control {
+            state::push_event(
+                state,
+                "ESLinker vendor control service found (FFF1/FFF2) — starting handshake",
+            );
+        } else if allow_control {
+            state::push_event(
+                state,
+                "Telemetry connected; belt control is on standby (engages on first command)",
+            );
+        }
+    } else if allow_control && unlock_frame.is_none() {
         // Non-Huawei FTMS pads have no unlock channel: request control right away.
-        handshake_stage = 3;
         match ControlCommand::RequestControl.encode() {
             Ok(bytes) => match write_control(&peripheral, &control, &bytes).await {
                 Ok(()) => {
@@ -484,25 +513,41 @@ async fn connected_loop(
 
                 if vendor_mode {
                     if let Some(vw) = &vendor_write {
-                        if !vendor_unlocked && now >= vendor_next_handshake {
-                            vendor_next_handshake = now + Duration::from_secs(2);
-                            match write_vendor(&peripheral, vw, &VENDOR_HANDSHAKE).await {
-                                Ok(()) => tracing::debug!("vendor handshake sent"),
-                                Err(e) => state::push_event(state, format!("Vendor handshake write failed: {e:#}")),
+                        if !vendor_unlocked {
+                            if let Some(at) = vendor_next_handshake {
+                                if now >= at {
+                                    vendor_next_handshake = Some(now + Duration::from_secs(2));
+                                    match write_vendor(&peripheral, vw, &VENDOR_HANDSHAKE).await {
+                                        Ok(()) => tracing::debug!("vendor handshake sent"),
+                                        Err(e) => state::push_event(state, format!("Vendor handshake write failed: {e:#}")),
+                                    }
+                                }
                             }
-                        }
-                        if vendor_unlocked
-                            && vendor_send_enabled
-                            && now.duration_since(vendor_last_keepalive) >= Duration::from_millis(450)
-                        {
-                            let target = state.lock().unwrap().target_speed;
-                            let raw = vendor_speed_raw(target);
-                            let _ = write_vendor(&peripheral, vw, &[0x01, 0x01, raw]).await;
-                            let _ = write_vendor(&peripheral, vw, &[0x04, 0x01, 0x00]).await;
-                            vendor_last_keepalive = now;
-                            if vendor_last_raw != Some(raw) {
-                                vendor_last_raw = Some(raw);
-                                tracing::debug!("vendor speed keepalive raw={raw} ({target:.1} km/h)");
+                        } else {
+                            while let Some(cmd) = pending_controls.pop_front() {
+                                run_vendor_command(
+                                    state,
+                                    &peripheral,
+                                    vw,
+                                    cmd,
+                                    &mut vendor_send_enabled,
+                                    &mut vendor_user_halted,
+                                    &mut vendor_last_keepalive,
+                                )
+                                .await;
+                            }
+                            if vendor_send_enabled
+                                && now.duration_since(vendor_last_keepalive) >= Duration::from_millis(450)
+                            {
+                                let target = state.lock().unwrap().target_speed;
+                                let raw = vendor_speed_raw(target);
+                                let _ = write_vendor(&peripheral, vw, &[0x01, 0x01, raw]).await;
+                                let _ = write_vendor(&peripheral, vw, &[0x04, 0x01, 0x00]).await;
+                                vendor_last_keepalive = now;
+                                if vendor_last_raw != Some(raw) {
+                                    vendor_last_raw = Some(raw);
+                                    tracing::debug!("vendor speed keepalive raw={raw} ({target:.1} km/h)");
+                                }
                             }
                         }
                     }
@@ -584,67 +629,35 @@ async fn connected_loop(
                         return;
                     }
                     BleCommand::Control(cmd) => {
-                        if vendor_mode {
-                            match cmd {
-                                ControlCommand::SetTargetSpeed(kmh) => {
-                                    let (min, max) = speed_bounds(state);
-                                    let kmh = kmh.clamp(min, max);
-                                    let moving = state.lock().unwrap().data.speed_kmh() > 0.01;
-                                    {
-                                        let mut st = state.lock().unwrap();
-                                        st.target_speed = kmh;
-                                        st.target_user_set = true;
-                                    }
-                                    if moving || vendor_send_enabled {
-                                        vendor_send_enabled = true;
-                                        vendor_user_halted = false;
-                                        vendor_last_keepalive = Instant::now() - Duration::from_secs(1);
-                                        state::push_event(
-                                            state,
-                                            format!(
-                                                "Control → target speed {kmh:.1} km/h (vendor raw {})",
-                                                vendor_speed_raw(kmh)
-                                            ),
-                                        );
-                                    } else {
-                                        state::push_event(
-                                            state,
-                                            format!("Target speed {kmh:.1} km/h queued — press Start to apply"),
-                                        );
-                                    }
+                        if !allow_control {
+                            state::push_event(
+                                state,
+                                format!("Control ignored — read-only mode ({})", cmd.label()),
+                            );
+                        } else if vendor_mode {
+                            if vendor_unlocked {
+                                if let Some(vw) = &vendor_write {
+                                    run_vendor_command(
+                                        state,
+                                        &peripheral,
+                                        vw,
+                                        cmd,
+                                        &mut vendor_send_enabled,
+                                        &mut vendor_user_halted,
+                                        &mut vendor_last_keepalive,
+                                    )
+                                    .await;
                                 }
-                                ControlCommand::StartOrResume => {
-                                    let (min, max) = speed_bounds(state);
-                                    let target = state.lock().unwrap().target_speed.clamp(min, max);
-                                    vendor_user_halted = false;
-                                    vendor_send_enabled = true;
-                                    vendor_last_keepalive = Instant::now() - Duration::from_secs(1);
-                                    {
-                                        let mut st = state.lock().unwrap();
-                                        st.target_speed = target;
-                                        st.target_user_set = true;
-                                    }
+                            } else {
+                                if vendor_next_handshake.is_none() {
+                                    vendor_next_handshake =
+                                        Some(Instant::now() + Duration::from_millis(50));
                                     state::push_event(
                                         state,
-                                        format!(
-                                            "Control → start (vendor target {target:.1} km/h, raw {})",
-                                            vendor_speed_raw(target)
-                                        ),
+                                        "Control requested — engaging ESLinker vendor link",
                                     );
                                 }
-                                ControlCommand::Pause | ControlCommand::Stop => {
-                                    vendor_send_enabled = false;
-                                    vendor_user_halted = true;
-                                    if let Some(vw) = &vendor_write {
-                                        let _ = write_vendor(&peripheral, vw, &[0x01, 0x01, 0x00]).await;
-                                        let _ = write_vendor(&peripheral, vw, &[0x04, 0x01, 0x00]).await;
-                                    }
-                                    state::push_event(
-                                        state,
-                                        format!("Control → {} (vendor speed 0)", cmd.label()),
-                                    );
-                                }
-                                ControlCommand::RequestControl => {}
+                                pending_controls.push_back(cmd);
                             }
                         } else {
                             match cmd {
@@ -687,15 +700,18 @@ async fn connected_loop(
                     let b = &note.value;
                     if b.first() == Some(&0x08) {
                         // Pad asks for the unlock frame; reply with unlock + speed limit query.
-                        if let Some(vw) = &vendor_write {
-                            let _ = write_vendor(&peripheral, vw, &VENDOR_UNLOCK).await;
-                            tokio::time::sleep(Duration::from_millis(150)).await;
-                            let _ = write_vendor(&peripheral, vw, &VENDOR_SPEED_QUERY).await;
-                            tracing::debug!("vendor unlock frame sent");
+                        if allow_control {
+                            if let Some(vw) = &vendor_write {
+                                let _ = write_vendor(&peripheral, vw, &VENDOR_UNLOCK).await;
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                let _ = write_vendor(&peripheral, vw, &VENDOR_SPEED_QUERY).await;
+                                tracing::debug!("vendor unlock frame sent");
+                            }
                         }
                     } else if !b.is_empty() {
-                        if !vendor_unlocked {
+                        if allow_control && !vendor_unlocked {
                             vendor_unlocked = true;
+                            vendor_next_handshake = None;
                             {
                                 let mut st = state.lock().unwrap();
                                 st.vendor_control = true;
@@ -704,7 +720,17 @@ async fn connected_loop(
                             state::push_event(state, "ESLinker vendor link unlocked — control ready");
                         }
                         match b[0] {
-                            0xE0 if b.len() >= 3 => tracing::debug!("vendor speed frame raw={}", b[2]),
+                            0xE0 if b.len() >= 3 => {
+                                // Vendor speed frame: raw = mph * 10; convert to km/h.
+                                let kmh = (b[2] as f64 / 10.0) / 0.62137;
+                                tracing::debug!("vendor speed frame raw={} ({kmh:.2} km/h)", b[2]);
+                                let mut st = state.lock().unwrap();
+                                st.data.speed_kmh = Some(kmh);
+                                st.last_notification = Some(Instant::now());
+                                if !st.target_user_set && kmh > 0.01 {
+                                    st.target_speed = kmh;
+                                }
+                            }
                             0xE1 if b.len() >= 3 => tracing::debug!("vendor incline frame raw={}", b[2]),
                             0x05 => tracing::debug!("vendor status frame: {:02x?}", b),
                             _ => {}
@@ -724,7 +750,7 @@ async fn connected_loop(
                                 st.data = data;
                                 st.last_notification = Some(Instant::now());
                             }
-                            if vendor_mode {
+                            if vendor_mode && allow_control {
                                 if moving {
                                     zero_since = None;
                                     if !vendor_send_enabled && !vendor_user_halted {
@@ -841,6 +867,74 @@ async fn send_control(
             Err(e) => state::push_event(state, format!("Control {} failed: {e:#}", cmd.label())),
         },
         Err(e) => state::set_error(state, format!("{e:#}")),
+    }
+}
+
+/// Execute a control command over the ESLinker vendor protocol (FFF2).
+async fn run_vendor_command(
+    state: &SharedState,
+    peripheral: &Peripheral,
+    vendor_write: &Characteristic,
+    cmd: ControlCommand,
+    send_enabled: &mut bool,
+    user_halted: &mut bool,
+    last_keepalive: &mut Instant,
+) {
+    match cmd {
+        ControlCommand::SetTargetSpeed(kmh) => {
+            let (min, max) = speed_bounds(state);
+            let kmh = kmh.clamp(min, max);
+            let moving = state.lock().unwrap().data.speed_kmh() > 0.01;
+            {
+                let mut st = state.lock().unwrap();
+                st.target_speed = kmh;
+                st.target_user_set = true;
+            }
+            if moving || *send_enabled {
+                *send_enabled = true;
+                *user_halted = false;
+                *last_keepalive = Instant::now() - Duration::from_secs(1);
+                state::push_event(
+                    state,
+                    format!(
+                        "Control → target speed {kmh:.1} km/h (vendor raw {})",
+                        vendor_speed_raw(kmh)
+                    ),
+                );
+            } else {
+                state::push_event(
+                    state,
+                    format!("Target speed {kmh:.1} km/h queued — press Start to apply"),
+                );
+            }
+        }
+        ControlCommand::StartOrResume => {
+            let (min, max) = speed_bounds(state);
+            let target = state.lock().unwrap().target_speed.clamp(min, max);
+            *user_halted = false;
+            *send_enabled = true;
+            *last_keepalive = Instant::now() - Duration::from_secs(1);
+            {
+                let mut st = state.lock().unwrap();
+                st.target_speed = target;
+                st.target_user_set = true;
+            }
+            state::push_event(
+                state,
+                format!(
+                    "Control → start (vendor target {target:.1} km/h, raw {})",
+                    vendor_speed_raw(target)
+                ),
+            );
+        }
+        ControlCommand::Pause | ControlCommand::Stop => {
+            *send_enabled = false;
+            *user_halted = true;
+            let _ = write_vendor(peripheral, vendor_write, &[0x01, 0x01, 0x00]).await;
+            let _ = write_vendor(peripheral, vendor_write, &[0x04, 0x01, 0x00]).await;
+            state::push_event(state, format!("Control → {} (vendor speed 0)", cmd.label()));
+        }
+        ControlCommand::RequestControl => {}
     }
 }
 
