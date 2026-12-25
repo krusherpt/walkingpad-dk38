@@ -31,13 +31,16 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 - egui GUI, plugin host and HTTP bridge example: verified on the same unit.
 - Belt controls (Start/Pause/Stop/Set speed): implemented over the ESLinker
   vendor service (FFF1/FFF2, the same protocol the Besyfit app uses).
-  Handshake/unlock and the speed-target frames were verified against the
-  tested unit; Start/Pause/Stop use those same speed frames - try them on an
-  idle, unoccupied pad first. The FTMS Control Point path is kept for other
-  FTMS pads without the vendor service. See **Control protocol notes** below.
+  Handshake/unlock, Start, Pause, Resume and Stop were verified live on an
+  unoccupied pad at 1.9 mph: Start ramps up after the pad countdown, Pause/Stop
+  bring the belt to 0 mph (about 6 s deceleration) and the vendor link stays
+  engaged between commands. The first command in a session still triggers the
+  handshake, which stops/resets the belt session, so use it on an idle pad.
+  The FTMS Control Point path is kept for other FTMS pads without the vendor
+  service. See **Control protocol notes** below.
 - Session history (JSONL), today totals and vendor-speed metric integration:
-  implemented with unit tests; vendor control mode metric integration still
-  needs a live belt-control session to confirm end-to-end.
+  verified live, including vendor-control mode distance/elapsed integration
+  from `0xE0` speed frames during a Start/Pause/Resume/Stop test.
 - Profiles, History/Profiles GUI views, session notes/activity editing and
   `/sessions` bridge endpoint: verified live in the GUI (dashboard, profiles and
   history views captured) and with Rust/Python tests.

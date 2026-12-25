@@ -37,8 +37,14 @@ your health data.
 
 Requirements: Android Studio with **compileSdk 36** and **AGP 8.9.1+**
 (required by `androidx.health.connect:connect-client:1.1.0`), or a matching
-Gradle/JDK 17 setup. The project has not been compiled on this workstation
-because no Android SDK is installed here.
+Gradle/JDK 17 setup. The project is compiled in the repository's GitHub Actions
+`android` CI job (debug APK uploaded as the `walkingpad-health-sync-debug`
+artifact); this workstation has no Android SDK, so local builds were not run.
+Download the CI-built APK with:
+
+```sh
+gh run download -n walkingpad-health-sync-debug
+```
 
 ```sh
 cd android/health-connect-sync
