@@ -305,8 +305,9 @@ install the companion app, enter the desktop bridge URL
 `~/.config/walkingpad-dk38/bridge-token`, grant Health Connect write
 permissions, and tap **Sync**. See
 [`android/health-connect-sync/README.md`](android/health-connect-sync/README.md)
-for build/setup details. The Android project is unbuilt on this workstation
-(no Android SDK); the desktop `/sessions` endpoint it consumes is tested.
+for build/setup details. The Android APK is built by GitHub Actions CI
+(`walkingpad-health-sync-debug` artifact); the desktop `/sessions` endpoint it
+consumes is tested.
 
 ## systemd user unit (headless)
 
