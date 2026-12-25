@@ -1,0 +1,6 @@
+{
+  "name": "http-bridge",
+  "description": "Serves live pad state over HTTP for a Samsung Galaxy Watch / LAN client",
+  "command": ["python3", "http_bridge.py", "--host", "0.0.0.0", "--port", "8787"],
+  "env": {}
+}

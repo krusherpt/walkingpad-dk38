@@ -1,0 +1,13 @@
+[Unit]
+Description=WalkingPad DK-38 tracker + Discord activity
+After=bluetooth.service graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/walkingpad-dk38 --headless
+Environment=RUST_LOG=walkingpad_dk38=info
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

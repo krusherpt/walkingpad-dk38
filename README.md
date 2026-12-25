@@ -1,0 +1,199 @@
+# WalkingPad DK-38 controller
+
+Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
+(advertises as `ESLinker-XXXXXX`, manufacturer `YIJIAN`).
+
+- Live telemetry over Bluetooth **FTMS** (speed, distance, elapsed time, energy)
+- Belt controls: Start/Resume, Pause, Stop, target speed
+- **Discord Rich Presence**: current speed, distance and session timer
+- External **plugin system** (example: HTTP bridge for a Samsung Galaxy Watch)
+- Single binary for Linux (egui GUI + `--headless` mode)
+
+![WalkingPad DK-38 controller GUI](docs/screenshot.png)
+
+## Status
+
+- Live telemetry (speed, distance, elapsed time, energy) and Discord Rich
+  Presence: verified on the tested Lichico DK-38AB-2 (firmware 2.4.9).
+- egui GUI, plugin host and HTTP bridge example: verified on the same unit.
+- Belt controls (Start/Pause/Stop/Set speed): implemented on the FTMS Control
+  Point; see **Control handshake notes** below for the current firmware
+  caveat.
+
+> [!IMPORTANT]
+> ## AI use disclaimer
+>
+> This repository was created with **AI assistance** (AI coding agents and
+> assistant tools). Code, documentation and the protocol notes below were
+> produced or edited by AI and have not been independently audited line by
+> line by a human. They are provided **as-is, without warranty**; use at your
+> own risk.
+>
+> The control features drive a **motorized belt**. Only use them when you can
+> safely stop the pad by hand, keep clear of the belt while testing, and
+> verify the behaviour on your own unit before trusting it. Protocol details
+> are partly based on inspecting the public Besyfit Android app (`com.besy.fit`)
+> and community reverse-engineering; firmware revisions can differ.
+
+## Tested hardware
+
+| Item | Value observed on the tested unit |
+| --- | --- |
+| Pad | Lichico DK-38AB-2 ("Portable Walkingpad") |
+| BLE name | `ESLinker-C5B365` |
+| Manufacturer / model | `YIJIAN` / `42AN` |
+| Firmware / software | `2.4.9` / `V1.0.0` |
+| Speed range | 0.5–4.0 km/h (reported increment 0, used 0.1) |
+| FTMS service | `00001826-0000-1000-8000-00805f9b34fb` |
+| Treadmill Data | `00002acd-…` (notify) |
+| Training Status | `00002ad3-…` (read/notify) — `0x0d` = manual mode |
+| Supported Speed Range | `00002ad4-…` (read) |
+| Control Point | `00002ad9-…` (write/indicate) |
+| Fitness Machine Status | `00002ada-…` (notify) |
+| Vendor unlock | `d18d2c10-c44c-11e8-a355-529269fb1459` (write, inside FTMS) |
+| Vendor service | `0000fff0-…` with `fff1` notify / `fff2` write |
+| Manufacturer data | `01 05 00 ff ff` (Huawei FTMS marker) |
+
+Other ESLinker / YIJIAN FTMS walking pads may work; other vendors are untested.
+
+## How it works
+
+```mermaid
+flowchart LR
+  P[Walking pad<br/>ESLinker FTMS] -- 2ACC / 2AD4 / 2ACD / 2AD3 / 2ADA --> B[BLE task]
+  B -- 2AD9 + d18d2c10 unlock --> P
+  B --> S[(PadState)]
+  S --> G[egui controller GUI]
+  S --> D[Discord IPC SET_ACTIVITY]
+  S --> X[Plugin host<br/>JSON lines]
+  X -- commands --> B
+```
+
+- **BLE** (`src/ble.rs`): scans for the configured name/MAC, connects, subscribes
+  to `2ACD`/`2AD3`/`2ADA`/`2AD9`, reads device info and the speed range.
+  Control uses FTMS Control Point writes. On Huawei/ESLinker FTMS pads
+  (manufacturer data `01 05 00 ff ff`) it first writes an unlock frame to
+  `d18d2c10` derived from the last 6 hex characters of the device name, as the
+  Besyfit app does.
+- **FTMS** (`src/ftms.rs`): pure decoders/encoders with unit tests. The tested
+  pad reports flags `0x0484` (speed, total distance, energy, elapsed time).
+- **Discord** (`src/discord.rs`): local Discord IPC (`discord-ipc-0..9`,
+  including Vesktop's arRPC socket), SET_ACTIVITY with
+  `details = "3.2 km/h"`, `state = "1.33 km · 92 kcal"` and a session start
+  timestamp for the elapsed timer. Clears the activity when the pad
+  disconnects or stops sending telemetry for 15 s.
+- **Plugins** (`src/plugins.rs`): spawns the executables listed in
+  `<plugin-dir>/*/plugin.json` and exchanges newline-delimited JSON over
+  stdin/stdout. See [docs/PLUGINS.md](docs/PLUGINS.md).
+- **GUI** (`src/ui.rs`): egui/eframe dark dashboard with live tiles, controls,
+  device info, Discord status, plugin list and an event log.
+
+## Build and run
+
+Requirements: Rust 1.85+, BlueZ (`bluetoothd` running), Linux Wayland/X11 for
+the GUI. A Bluetooth adapter must be powered and the pad not connected to the
+phone app (the pad takes one connection at a time).
+
+```sh
+cargo build --release
+
+# GUI (auto-connects to ESLinker-*)
+./target/release/walkingpad-dk38
+
+# Headless: print metrics and publish Discord activity
+./target/release/walkingpad-dk38 --headless
+
+# Explicit device / own Discord application
+./target/release/walkingpad-dk38 --addr 3B:B9:37:C5:B3:65 --client-id <APP_ID>
+```
+
+### CLI
+
+| Flag | Default / env | Meaning |
+| --- | --- | --- |
+| `--headless` | off | No GUI; auto-connect, print metrics, publish Discord presence |
+| `--addr <MAC>` | `WALKINGPAD_ADDR` | Exact Bluetooth address (disables name discovery) |
+| `--device <prefix>` | `ESLinker` (`WALKINGPAD_DEVICE`) | Name prefix to discover |
+| `--client-id <id>` | `DISCORD_CLIENT_ID` | Discord application ID for Rich Presence |
+| `--no-discord` | off | Disable Discord activity |
+| `--ipc-path <path>` | `DISCORD_IPC_PATH` / auto | Explicit Discord IPC socket |
+| `--plugin-dir <path>` | `~/.config/walkingpad-dk38/plugins` | Directory of plugin manifests |
+| `--no-plugins` | off | Disable plugins |
+| `--no-auto-connect` | off | Wait for the GUI Connect button |
+| `--command <cmd>` | `WALKINGPAD_COMMAND` | One-shot control: `start`, `pause`, `stop`, `speed=3.2`, `speed=live`, then exit |
+
+`--command speed=live` sends the speed the belt is already running at (a no-op
+target) which is useful for verifying control permission safely.
+
+### Control handshake notes
+
+The Besyfit app (`com.besy.fit`) classifies this pad as a Huawei FTMS mill
+(manufacturer data `01 05 00 ff ff`). On connect it writes an 8-byte unlock
+frame to `d18d2c10-…` twice, 1800 ms apart, then sends FTMS procedures to the
+Control Point (`2AD9`), always preceding each procedure with `REQUEST_CONTROL`
+(`0x00`, 30–50 ms gap). The unlock frame is `[0x01, 0x00, d0, d1, d2, d3, d4, d5]`
+where `d0..d5` are the 0..15 values of the last six hex characters of the
+device name (`ESLinker-C5B365` → `C5B365` → `0C 05 0B 03 06 05`).
+
+On the tested unit, while the belt was running from the physical controls,
+the Control Point still answered `0x05` (control not permitted) to
+`REQUEST_CONTROL` and `SET_TARGET_SPEED` after this unlock. Whether the unlock
+is only accepted while the pad is idle, or this firmware always reports
+`0x05`, is not yet confirmed - treat belt controls as experimental on this
+unit until verified on an idle pad. Telemetry and Discord activity are
+unaffected.
+
+### Discord activity
+
+The publisher talks to the local Discord IPC socket. On this desktop Vesktop
+(arRPC) provides `/run/user/<uid>/discord-ipc-0` when *Settings → Rich Presence
+(arRPC)* is enabled; official Discord desktop also works. No bot token is
+required - just a Discord application ID for the activity name.
+
+The default `DISCORD_CLIENT_ID` baked in is the app ID from the existing
+NaviComCord token (`1427646997648773230`); create your own application in the
+[Discord Developer Portal](https://discord.com/developers/applications) and
+pass its ID (or set `DISCORD_CLIENT_ID`) if you want a dedicated name.
+
+While live the activity shows:
+
+- details: `3.2 km/h`
+- state: `1.33 km · 92 kcal`
+- elapsed timer from the pad's `elapsed_s`
+
+### Plugins and Galaxy Watch
+
+See [docs/PLUGINS.md](docs/PLUGINS.md). The bundled example
+`examples/plugins/http-bridge/` exposes the latest state at
+`http://<host>:8787/activity` (read-only by default, `--allow-control` to also
+forward commands). Point a Wear OS / Galaxy Watch app at that URL on the same
+Wi-Fi network, or write a custom plugin for your preferred watch transport.
+
+## systemd user unit (headless)
+
+`contrib/walkingpad-dk38.service`:
+
+```sh
+mkdir -p ~/.config/systemd/user ~/.config/walkingpad-dk38/plugins
+cp contrib/walkingpad-dk38.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now walkingpad-dk38
+```
+
+## Project layout
+
+```
+src/ftms.rs     FTMS decode/encode + tests
+src/ble.rs      scan/connect/subscribe/control
+src/state.rs    shared PadState
+src/discord.rs  Discord IPC Rich Presence
+src/plugins.rs  plugin host + tests
+src/ui.rs       egui GUI
+src/main.rs     CLI, tasks, headless/one-shot modes
+docs/PLUGINS.md plugin protocol
+examples/plugins/http-bridge/  watch/LAN bridge example
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

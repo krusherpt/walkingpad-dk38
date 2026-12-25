@@ -1,0 +1,321 @@
+mod ble;
+mod discord;
+mod ftms;
+mod plugins;
+mod state;
+mod ui;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use clap::Parser;
+use tokio::sync::mpsc::unbounded_channel;
+
+use crate::ble::{BleCommand, BleOptions};
+use crate::ftms::ControlCommand;
+use crate::state::{ConnectionState, PadState, SharedState};
+
+/// Fallback Discord application ID so the activity works out of the box.
+/// Override with --client-id / DISCORD_CLIENT_ID to use your own app name.
+const DEFAULT_DISCORD_CLIENT_ID: &str = "1427646997648773230";
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "walkingpad-dk38",
+    version,
+    about = "Controller GUI + Discord Rich Presence for the Lichico DK-38AB-2 (ESLinker) walking pad"
+)]
+struct Cli {
+    /// Run without a window: auto-connect, print metrics and publish Discord activity
+    #[arg(long)]
+    headless: bool,
+
+    /// Bluetooth address (MAC) of the pad; disables name-prefix discovery
+    #[arg(long, env = "WALKINGPAD_ADDR")]
+    addr: Option<String>,
+
+    /// Device name prefix to discover when --addr is unset
+    #[arg(long, env = "WALKINGPAD_DEVICE", default_value = "ESLinker")]
+    device: String,
+
+    /// Discord application (client) ID for Rich Presence
+    #[arg(long, env = "DISCORD_CLIENT_ID")]
+    client_id: Option<String>,
+
+    /// Disable Discord Rich Presence
+    #[arg(long)]
+    no_discord: bool,
+
+    /// Explicit Discord IPC socket path (default: auto-discover discord-ipc-0..9)
+    #[arg(long, env = "DISCORD_IPC_PATH")]
+    ipc_path: Option<PathBuf>,
+
+    /// Do not connect automatically at startup
+    #[arg(long)]
+    no_auto_connect: bool,
+
+    /// One-shot control command (auto-connects, sends, exits): `start`, `pause`, `stop`, `speed=3.2`
+    #[arg(long, env = "WALKINGPAD_COMMAND")]
+    command: Option<String>,
+
+    /// Directory containing plugin manifests (default: ~/.config/walkingpad-dk38/plugins)
+    #[arg(long, env = "WALKINGPAD_PLUGIN_DIR")]
+    plugin_dir: Option<PathBuf>,
+
+    /// Disable external plugins
+    #[arg(long)]
+    no_plugins: bool,
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("walkingpad_dk38=info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let selector = cli.addr.clone().unwrap_or_else(|| cli.device.clone());
+    let client_id = cli
+        .client_id
+        .clone()
+        .unwrap_or_else(|| DEFAULT_DISCORD_CLIENT_ID.to_string());
+
+    let state: SharedState = Arc::new(Mutex::new(PadState::default()));
+    {
+        let mut st = state.lock().unwrap();
+        st.discord.enabled = !cli.no_discord;
+        st.discord.client_id = client_id;
+        st.discord.ipc_path = cli.ipc_path.as_ref().map(|p| p.to_string_lossy().to_string());
+        if let Some(addr) = &cli.addr {
+            st.device.address = Some(addr.clone());
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let (tx, rx) = unbounded_channel::<BleCommand>();
+    rt.spawn(ble::run(
+        state.clone(),
+        rx,
+        BleOptions {
+            device: selector.clone(),
+            auto_connect: !cli.no_auto_connect,
+        },
+    ));
+    let _discord_thread = discord::spawn_thread(state.clone());
+    let mut plugin_host = plugin_directory(&cli)
+        .map(|dir| plugins::PluginHost::start(state.clone(), tx.clone(), dir));
+
+    if let Some(command_text) = cli.command.clone() {
+        let code = rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+            loop {
+                {
+                    let st = state.lock().unwrap();
+                    if st.connection == ConnectionState::Connected
+                        && st.control_probed
+                        && st.last_notification.is_some()
+                    {
+                        break;
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    eprintln!("timed out waiting for the pad to connect");
+                    return 1;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+
+            let cmd = if command_text.trim().eq_ignore_ascii_case("speed=live") {
+                // Send the speed the belt is already running at (no-op target).
+                let live = state.lock().unwrap().data.speed_kmh();
+                if live < 0.05 {
+                    eprintln!("belt is stationary; refusing speed=live");
+                    return 2;
+                }
+                ControlCommand::SetTargetSpeed(live)
+            } else {
+                match parse_command(&command_text) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        return 2;
+                    }
+                }
+            };
+            let _ = tx.send(BleCommand::Control(cmd));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+
+            let st = state.lock().unwrap();
+            for line in st.events.iter().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+                println!("{line}");
+            }
+            drop(st);
+            0
+        });
+        shutdown_ble(&rt, &tx, &state);
+        if let Some(host) = plugin_host.as_mut() {
+            host.stop();
+        }
+        rt.shutdown_background();
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
+    if cli.headless {
+        println!("walkingpad-dk38 (headless): looking for `{selector}`");
+        rt.block_on(async {
+            tokio::select! {
+                _ = shutdown_signal() => {}
+                _ = async {
+                    let mut tick = tokio::time::interval(Duration::from_secs(2));
+                    loop {
+                        tick.tick().await;
+                        let st = state.lock().unwrap().clone();
+                        match st.connection {
+                            ConnectionState::Connected => {
+                                let d = &st.data;
+                                println!(
+                                    "{:>5.1} km/h | {:>6.2} km | {} | {} kcal | discord: {}",
+                                    d.speed_kmh(),
+                                    d.distance_km(),
+                                    d.elapsed_s.map(fmt_duration).unwrap_or_else(|| "--:--".into()),
+                                    d.total_energy_kcal
+                                        .map(|k| k.to_string())
+                                        .unwrap_or_else(|| "—".into()),
+                                    st.discord
+                                        .last_activity
+                                        .clone()
+                                        .unwrap_or_else(|| "idle".into()),
+                                );
+                            }
+                            other => {
+                                println!("{}", other.label());
+                            }
+                        }
+                    }
+                } => {}
+            }
+        });
+        shutdown_ble(&rt, &tx, &state);
+        if let Some(host) = plugin_host.as_mut() {
+            host.stop();
+        }
+        rt.shutdown_background();
+        return Ok(());
+    }
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([980.0, 760.0])
+            .with_min_inner_size([820.0, 620.0])
+            .with_title("WalkingPad DK-38"),
+        ..Default::default()
+    };
+
+    let ui_state = state.clone();
+    let ui_tx = tx.clone();
+    let ui_selector = selector.clone();
+    let result = eframe::run_native(
+        "WalkingPad DK-38",
+        native_options,
+        Box::new(move |cc| {
+            Ok(Box::new(ui::App::new(
+                cc,
+                ui_state.clone(),
+                ui_tx.clone(),
+                ui_selector.clone(),
+            )))
+        }),
+    );
+
+    shutdown_ble(&rt, &tx, &state);
+    if let Some(host) = plugin_host.as_mut() {
+        host.stop();
+    }
+    rt.shutdown_background();
+    result.map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
+    Ok(())
+}
+
+/// Resolves on Ctrl+C or SIGTERM (systemd stop).
+async fn shutdown_signal() {
+    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(sig) => sig,
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
+/// Ask the BLE task to disconnect and wait until BlueZ confirms the link is down.
+fn shutdown_ble(
+    rt: &tokio::runtime::Runtime,
+    tx: &tokio::sync::mpsc::UnboundedSender<BleCommand>,
+    state: &SharedState,
+) {
+    let _ = tx.send(BleCommand::Disconnect);
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            if state.lock().unwrap().connection == ConnectionState::Disconnected {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+}
+
+fn plugin_directory(cli: &Cli) -> Option<PathBuf> {
+    if cli.no_plugins {
+        return None;
+    }
+    if let Some(dir) = &cli.plugin_dir {
+        return Some(dir.clone());
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("walkingpad-dk38").join("plugins"))
+}
+
+fn parse_command(text: &str) -> Result<ControlCommand> {
+    let t = text.trim().to_lowercase();
+    if t == "start" || t == "resume" {
+        Ok(ControlCommand::StartOrResume)
+    } else if t == "pause" {
+        Ok(ControlCommand::Pause)
+    } else if t == "stop" {
+        Ok(ControlCommand::Stop)
+    } else if let Some(rest) = t.strip_prefix("speed=") {
+        let kmh: f64 = rest.trim().parse().with_context(|| format!("bad speed `{rest}`"))?;
+        Ok(ControlCommand::SetTargetSpeed(kmh))
+    } else {
+        bail!("unknown command `{text}` (use start, pause, stop, speed=<km/h>)")
+    }
+}
+
+fn fmt_duration(secs: u16) -> String {
+    let s = secs as u32;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+}

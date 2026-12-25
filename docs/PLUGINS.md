@@ -1,0 +1,120 @@
+# Plugins
+
+`walkingpad-dk38` can run external programs that receive the live pad state and
+can send control commands back. A plugin is any executable with a `plugin.json`
+manifest; it does not need to be written in Rust.
+
+```
+plugins directory (default ~/.config/walkingpad-dk38/plugins, or --plugin-dir)
+  http-bridge/
+    plugin.json
+    http_bridge.py
+```
+
+## Manifest
+
+`plugin.json`:
+
+```json
+{
+  "name": "http-bridge",
+  "description": "Serves live pad state over HTTP for a Galaxy Watch / LAN client",
+  "enabled": true,
+  "command": ["python3", "http_bridge.py", "--host", "0.0.0.0", "--port", "8787"],
+  "env": {"OPTIONAL_VAR": "value"}
+}
+```
+
+- `command` is executed with the manifest's directory as the working directory.
+- `env` (optional) adds environment variables.
+- `enabled` defaults to `true`.
+- A plugin can also be a flat `<plugins-dir>/<name>.json` file.
+- Plugin stderr is inherited from the host, so it shows up in the terminal.
+
+## Protocol
+
+Newline-delimited JSON (one JSON object per line, UTF-8).
+
+### Host → plugin (plugin stdin)
+
+On start:
+
+```json
+{"type":"hello","protocol":1,"app":"walkingpad-dk38","version":"0.1.0","plugin":"http-bridge"}
+```
+
+On change and every 5 s (heartbeat):
+
+```json
+{
+  "type": "state",
+  "connected": true,
+  "connection": "connected",
+  "control_ready": true,
+  "speed_kmh": 3.2,
+  "distance_m": 1330,
+  "distance_km": 1.33,
+  "elapsed_s": 1580,
+  "energy_kcal": 92,
+  "target_speed_kmh": 3.2,
+  "speed_range_kmh": [0.5, 4.0],
+  "timestamp_ms": 1766660000000
+}
+```
+
+- `connection` is one of `disconnected`, `scanning`, `connecting`, `connected`, `reconnecting`.
+- `distance_m`, `distance_km`, `elapsed_s`, `energy_kcal` and `speed_range_kmh` are `null` until the pad has provided them.
+- `control_ready` is `true` once the handshake/control probe has completed and control commands can be attempted.
+
+On host shutdown:
+
+```json
+{"type":"goodbye"}
+```
+
+### Plugin → host (plugin stdout)
+
+One JSON object per line. Unknown or invalid lines are logged and ignored.
+
+| Command | Effect |
+| --- | --- |
+| `{"cmd":"start"}` (or `"resume"`) | FTMS Start/Resume |
+| `{"cmd":"pause"}` | FTMS Pause |
+| `{"cmd":"stop"}` | FTMS Stop |
+| `{"cmd":"set_speed","kmh":3.2}` | Set target speed (clamped to the pad's supported range) |
+| `{"cmd":"log","message":"connected to watch"}` | Show a short status message next to the plugin in the GUI |
+
+Plugins are restarted automatically when they exit (2 s, 5 s, then 15 s
+backoff, up to 10 restarts). On shutdown the host sends `goodbye` and kills the
+plugin process.
+
+## Example: HTTP bridge for Samsung Galaxy Watch
+
+`examples/plugins/http-bridge/` is a standard-library Python plugin that serves
+the latest state snapshot over HTTP so a watch (or phone) on the same network
+can poll it:
+
+```sh
+./target/release/walkingpad-dk38 --plugin-dir examples/plugins
+curl http://<desktop-ip>:8787/activity
+```
+
+Endpoints:
+
+- `GET /activity` – latest JSON state (add `--allow-control` to the manifest
+  command to also enable `POST /command`).
+- `POST /command` (only with `--allow-control`) – forward `{"cmd":"pause"}`,
+  `{"cmd":"set_speed","kmh":3.0}`, etc. to the host.
+
+For a Galaxy Watch (Wear OS) app, point a tiny HTTP client at
+`http://<desktop-lan-ip>:8787/activity` every few seconds (Wear OS supports
+`HttpURLConnection`/OkHttp over Wi-Fi; the watch and PC must be on the same
+network). A future plugin can replace the HTTP bridge with a direct Bluetooth
+or phone-bridge transport - the host treats all plugins identically.
+
+## Notes
+
+- Deduplicate plugin names; only the first matching manifest is started.
+- Plugins share the host process lifetime; write files next to your plugin or
+  use `env` for configuration. Do not print anything except protocol lines to
+  stdout - use stderr for debugging.
