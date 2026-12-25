@@ -281,7 +281,7 @@ impl eframe::App for App {
                             let (text, color) = if st.control_held {
                                 ("Control: held", ACCENT)
                             } else if control_ready {
-                                ("Control: vendor handshake active", ACCENT)
+                                ("Control: vendor link ready (FFF1/FFF2)", ACCENT)
                             } else if connected && !st.control_probed {
                                 ("Control: waiting for handshake…", WARN)
                             } else if connected {

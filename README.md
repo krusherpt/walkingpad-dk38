@@ -16,9 +16,12 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 - Live telemetry (speed, distance, elapsed time, energy) and Discord Rich
   Presence: verified on the tested Lichico DK-38AB-2 (firmware 2.4.9).
 - egui GUI, plugin host and HTTP bridge example: verified on the same unit.
-- Belt controls (Start/Pause/Stop/Set speed): implemented on the FTMS Control
-  Point; see **Control handshake notes** below for the current firmware
-  caveat.
+- Belt controls (Start/Pause/Stop/Set speed): implemented over the ESLinker
+  vendor service (FFF1/FFF2, the same protocol the Besyfit app uses).
+  Handshake/unlock and the speed-target frames were verified against the
+  tested unit; Start/Pause/Stop use those same speed frames - try them on an
+  idle, unoccupied pad first. The FTMS Control Point path is kept for other
+  FTMS pads without the vendor service. See **Control protocol notes** below.
 
 > [!IMPORTANT]
 > ## AI use disclaimer
@@ -61,7 +64,7 @@ Other ESLinker / YIJIAN FTMS walking pads may work; other vendors are untested.
 ```mermaid
 flowchart LR
   P[Walking pad<br/>ESLinker FTMS] -- 2ACC / 2AD4 / 2ACD / 2AD3 / 2ADA --> B[BLE task]
-  B -- 2AD9 + d18d2c10 unlock --> P
+  B -- FFF2 handshake + speed frames --> P
   B --> S[(PadState)]
   S --> G[egui controller GUI]
   S --> D[Discord IPC SET_ACTIVITY]
@@ -70,11 +73,13 @@ flowchart LR
 ```
 
 - **BLE** (`src/ble.rs`): scans for the configured name/MAC, connects, subscribes
-  to `2ACD`/`2AD3`/`2ADA`/`2AD9`, reads device info and the speed range.
-  Control uses FTMS Control Point writes. On Huawei/ESLinker FTMS pads
-  (manufacturer data `01 05 00 ff ff`) it first writes an unlock frame to
-  `d18d2c10` derived from the last 6 hex characters of the device name, as the
-  Besyfit app does.
+  to `2ACD`/`2AD3`/`2ADA`/`2AD9` and the vendor notify characteristic `FFF1`,
+  reads device info and the speed range.
+  For pads exposing the `FFF0/FFF1/FFF2` vendor service (this ESLinker pad),
+  belt control goes through the vendor protocol: handshake, unlock and
+  500 ms speed/incline keepalive frames on `FFF2`. FTMS Control Point writes
+  (with the optional Huawei `d18d2c10` name-suffix unlock) remain for FTMS
+  pads that lack the vendor service.
 - **FTMS** (`src/ftms.rs`): pure decoders/encoders with unit tests. The tested
   pad reports flags `0x0484` (speed, total distance, energy, elapsed time).
 - **Discord** (`src/discord.rs`): local Discord IPC (`discord-ipc-0..9`,
@@ -125,23 +130,33 @@ cargo build --release
 `--command speed=live` sends the speed the belt is already running at (a no-op
 target) which is useful for verifying control permission safely.
 
-### Control handshake notes
+### Control protocol notes
 
-The Besyfit app (`com.besy.fit`) classifies this pad as a Huawei FTMS mill
-(manufacturer data `01 05 00 ff ff`). On connect it writes an 8-byte unlock
-frame to `d18d2c10-…` twice, 1800 ms apart, then sends FTMS procedures to the
-Control Point (`2AD9`), always preceding each procedure with `REQUEST_CONTROL`
-(`0x00`, 30–50 ms gap). The unlock frame is `[0x01, 0x00, d0, d1, d2, d3, d4, d5]`
-where `d0..d5` are the 0..15 values of the last six hex characters of the
-device name (`ESLinker-C5B365` → `C5B365` → `0C 05 0B 03 06 05`).
+The Besyfit app (`com.besy.fit`) classifies this pad under its YIJIAN mill
+family (`ESLinker` name) rather than as a standard FTMS mill, and controls it
+over the vendor service `0xFFF0`:
 
-On the tested unit, while the belt was running from the physical controls,
-the Control Point still answered `0x05` (control not permitted) to
-`REQUEST_CONTROL` and `SET_TARGET_SPEED` after this unlock. Whether the unlock
-is only accepted while the pad is idle, or this firmware always reports
-`0x05`, is not yet confirmed - treat belt controls as experimental on this
-unit until verified on an idle pad. Telemetry and Discord activity are
-unaffected.
+- `FFF1` (notify) carries the pad's frames; `FFF2` (write) takes commands.
+- **Handshake**: write `08 01 01` to `FFF2`. The pad replies
+  `08 04 01 00 00 01` on `FFF1`.
+- **Unlock**: write `08 04 01 00 00 01`, then query speed limits with
+  `09 01 01`. The tested pad replies `09 02 05 28` (raw 0.5–4.0, 0.1 mph
+  units).
+- **Drive**: every 500 ms while engaged, write speed `01 01 <raw>` and
+  incline `04 01 00`. `raw = round(kmh × 0.62137 × 10)` - e.g. 3.2 km/h sends
+  `raw = 20` (2.0 mph). The pad travels in 0.1 mph steps with 1 mph = 1.6 km/h.
+- **Stop / pause**: send speed `01 01 00` (and incline 0). A non-zero target
+  starts the belt after its short start-up countdown; speed 0 stops it.
+- Telemetry frames include `E0 ...` (speed) and `E1 ...` (incline); live
+  distance, elapsed time and energy in this app still come from FTMS
+  Treadmill Data (`2ACD`).
+
+The pad's FTMS Control Point (`2AD9`) answered `0x05` (control not permitted)
+to `REQUEST_CONTROL` and `SET_TARGET_SPEED` on the tested unit, including
+after the `d18d2c10` Huawei-style unlock frame
+`[0x01, 0x00, d0..d5]` (name suffix `C5B365` → `0C 05 0B 03 06 05`). That path
+is therefore not used for ESLinker pads here, though the code remains for
+other FTMS treadmills.
 
 ### Discord activity
 

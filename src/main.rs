@@ -150,7 +150,7 @@ fn main() -> Result<()> {
                 }
             };
             let _ = tx.send(BleCommand::Control(cmd));
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(6)).await;
 
             let st = state.lock().unwrap();
             for line in st.events.iter().rev().take(12).collect::<Vec<_>>().into_iter().rev() {

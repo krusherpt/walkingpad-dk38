@@ -31,6 +31,14 @@ pub const UUID_FIRMWARE_REVISION: Uuid = Uuid::from_u128(0x00002a26_0000_1000_80
 pub const UUID_SOFTWARE_REVISION: Uuid = Uuid::from_u128(0x00002a28_0000_1000_8000_00805f9b34fb);
 /// Huawei/ESLinker FTMS unlock channel advertised inside the FTMS service tree.
 pub const UUID_ODM_CONTROL: Uuid = Uuid::from_u128(0xd18d2c10_c44c_11e8_a355_529269fb1459);
+/// ESLinker/YIJIAN vendor treadmill service (0xFFF0): notify FFF1, write FFF2.
+pub const UUID_VENDOR_NOTIFY: Uuid = Uuid::from_u128(0x0000fff1_0000_1000_8000_00805f9b34fb);
+pub const UUID_VENDOR_WRITE: Uuid = Uuid::from_u128(0x0000fff2_0000_1000_8000_00805f9b34fb);
+
+// Frames from the Besyfit YJ-mill protocol (FF0/FFF1/FFF2).
+const VENDOR_HANDSHAKE: [u8; 3] = [0x08, 0x01, 0x01];
+const VENDOR_UNLOCK: [u8; 6] = [0x08, 0x04, 0x01, 0x00, 0x00, 0x01];
+const VENDOR_SPEED_QUERY: [u8; 3] = [0x09, 0x01, 0x01];
 
 #[derive(Debug, Clone)]
 pub struct BleOptions {
@@ -52,6 +60,8 @@ struct Connected {
     treadmill: Characteristic,
     control: Characteristic,
     odm: Option<Characteristic>,
+    vendor_notify: Option<Characteristic>,
+    vendor_write: Option<Characteristic>,
     status: Option<Characteristic>,
     training: Option<Characteristic>,
 }
@@ -251,6 +261,8 @@ async fn connect(state: &SharedState, selector: &str) -> Result<Connected> {
         treadmill,
         control,
         odm: find(UUID_ODM_CONTROL),
+        vendor_notify: find(UUID_VENDOR_NOTIFY),
+        vendor_write: find(UUID_VENDOR_WRITE),
         status: find(UUID_MACHINE_STATUS),
         training: find(UUID_TRAINING_STATUS),
     })
@@ -325,6 +337,8 @@ async fn connected_loop(
         treadmill,
         control,
         odm,
+        vendor_notify,
+        vendor_write,
         status,
         training,
     } = conn;
@@ -360,6 +374,18 @@ async fn connected_loop(
             tracing::debug!("subscribe Training Status failed: {e:#}");
         }
     }
+    if let Some(c) = &vendor_notify {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        if let Err(e) = peripheral.subscribe(c).await {
+            tracing::debug!("subscribe vendor notify FFF1 failed: {e:#}");
+        }
+    }
+
+    // ESLinker pads expose a vendor control service (FFF0/FFF1/FFF2) that the
+    // Besyfit app actually uses for speed control; the FTMS Control Point
+    // rejects commands with 0x05. When present, drive control over FFF2 while
+    // keeping FTMS for rich telemetry.
+    let vendor_mode = vendor_notify.is_some() && vendor_write.is_some();
 
     // Huawei/ESLinker FTMS pads advertise manufacturer data 01 05 00 ff ff and
     // expose d18d2c10-c44c-11e8-a355-529269fb1459. The official app unlocks the
@@ -370,10 +396,13 @@ async fn connected_loop(
     // The unlock is driven from the tick branch below rather than blocking the
     // loop so Treadmill Data notifications are processed immediately while the
     // ~4 s handshake runs.
-    let unlock_frame = odm
-        .as_ref()
-        .and_then(|_| huawei_unlock_frame(name.as_deref().unwrap_or("")));
-    if odm.is_some() && unlock_frame.is_none() {
+    let unlock_frame = if vendor_mode {
+        None
+    } else {
+        odm.as_ref()
+            .and_then(|_| huawei_unlock_frame(name.as_deref().unwrap_or("")))
+    };
+    if !vendor_mode && odm.is_some() && unlock_frame.is_none() {
         state::push_event(
             state,
             format!(
@@ -381,7 +410,7 @@ async fn connected_loop(
                 name.as_deref().unwrap_or("")
             ),
         );
-    } else if unlock_frame.is_some() {
+    } else if !vendor_mode && unlock_frame.is_some() {
         let suffix: String = name
             .as_deref()
             .unwrap_or("")
@@ -404,8 +433,23 @@ async fn connected_loop(
     let mut control_ack_deadline: Option<Instant> = None;
     let mut last_link_check = Instant::now();
 
-    // Non-Huawei FTMS pads have no unlock channel: request control right away.
-    if unlock_frame.is_none() {
+    // Vendor (FFF1/FFF2) control state.
+    let mut vendor_unlocked = false;
+    let mut vendor_next_handshake = Instant::now() + Duration::from_millis(300);
+    let mut vendor_send_enabled = false;
+    let mut vendor_user_halted = false;
+    let mut vendor_last_keepalive = Instant::now() - Duration::from_secs(1);
+    let mut vendor_last_raw: Option<u8> = None;
+    let mut zero_since: Option<Instant> = None;
+
+    if vendor_mode {
+        handshake_stage = 3;
+        state::push_event(
+            state,
+            "ESLinker vendor control service found (FFF1/FFF2) — starting handshake",
+        );
+    } else if unlock_frame.is_none() {
+        // Non-Huawei FTMS pads have no unlock channel: request control right away.
         handshake_stage = 3;
         match ControlCommand::RequestControl.encode() {
             Ok(bytes) => match write_control(&peripheral, &control, &bytes).await {
@@ -438,7 +482,31 @@ async fn connected_loop(
                     }
                 }
 
-                if let (Some(odm_char), Some(frame)) = (&odm, &unlock_frame) {
+                if vendor_mode {
+                    if let Some(vw) = &vendor_write {
+                        if !vendor_unlocked && now >= vendor_next_handshake {
+                            vendor_next_handshake = now + Duration::from_secs(2);
+                            match write_vendor(&peripheral, vw, &VENDOR_HANDSHAKE).await {
+                                Ok(()) => tracing::debug!("vendor handshake sent"),
+                                Err(e) => state::push_event(state, format!("Vendor handshake write failed: {e:#}")),
+                            }
+                        }
+                        if vendor_unlocked
+                            && vendor_send_enabled
+                            && now.duration_since(vendor_last_keepalive) >= Duration::from_millis(450)
+                        {
+                            let target = state.lock().unwrap().target_speed;
+                            let raw = vendor_speed_raw(target);
+                            let _ = write_vendor(&peripheral, vw, &[0x01, 0x01, raw]).await;
+                            let _ = write_vendor(&peripheral, vw, &[0x04, 0x01, 0x00]).await;
+                            vendor_last_keepalive = now;
+                            if vendor_last_raw != Some(raw) {
+                                vendor_last_raw = Some(raw);
+                                tracing::debug!("vendor speed keepalive raw={raw} ({target:.1} km/h)");
+                            }
+                        }
+                    }
+                } else if let (Some(odm_char), Some(frame)) = (&odm, &unlock_frame) {
                     if handshake_stage < 3 && now >= handshake_at {
                         match handshake_stage {
                             0 => {
@@ -515,31 +583,97 @@ async fn connected_loop(
                         let _ = peripheral.disconnect().await;
                         return;
                     }
-                    BleCommand::Control(cmd) => match cmd {
-                        ControlCommand::SetTargetSpeed(kmh) => {
-                            let (min, max) = speed_bounds(state);
-                            let kmh = kmh.clamp(min, max);
-                            {
-                                let mut st = state.lock().unwrap();
-                                st.target_speed = kmh;
-                                st.target_user_set = true;
+                    BleCommand::Control(cmd) => {
+                        if vendor_mode {
+                            match cmd {
+                                ControlCommand::SetTargetSpeed(kmh) => {
+                                    let (min, max) = speed_bounds(state);
+                                    let kmh = kmh.clamp(min, max);
+                                    let moving = state.lock().unwrap().data.speed_kmh() > 0.01;
+                                    {
+                                        let mut st = state.lock().unwrap();
+                                        st.target_speed = kmh;
+                                        st.target_user_set = true;
+                                    }
+                                    if moving || vendor_send_enabled {
+                                        vendor_send_enabled = true;
+                                        vendor_user_halted = false;
+                                        vendor_last_keepalive = Instant::now() - Duration::from_secs(1);
+                                        state::push_event(
+                                            state,
+                                            format!(
+                                                "Control → target speed {kmh:.1} km/h (vendor raw {})",
+                                                vendor_speed_raw(kmh)
+                                            ),
+                                        );
+                                    } else {
+                                        state::push_event(
+                                            state,
+                                            format!("Target speed {kmh:.1} km/h queued — press Start to apply"),
+                                        );
+                                    }
+                                }
+                                ControlCommand::StartOrResume => {
+                                    let (min, max) = speed_bounds(state);
+                                    let target = state.lock().unwrap().target_speed.clamp(min, max);
+                                    vendor_user_halted = false;
+                                    vendor_send_enabled = true;
+                                    vendor_last_keepalive = Instant::now() - Duration::from_secs(1);
+                                    {
+                                        let mut st = state.lock().unwrap();
+                                        st.target_speed = target;
+                                        st.target_user_set = true;
+                                    }
+                                    state::push_event(
+                                        state,
+                                        format!(
+                                            "Control → start (vendor target {target:.1} km/h, raw {})",
+                                            vendor_speed_raw(target)
+                                        ),
+                                    );
+                                }
+                                ControlCommand::Pause | ControlCommand::Stop => {
+                                    vendor_send_enabled = false;
+                                    vendor_user_halted = true;
+                                    if let Some(vw) = &vendor_write {
+                                        let _ = write_vendor(&peripheral, vw, &[0x01, 0x01, 0x00]).await;
+                                        let _ = write_vendor(&peripheral, vw, &[0x04, 0x01, 0x00]).await;
+                                    }
+                                    state::push_event(
+                                        state,
+                                        format!("Control → {} (vendor speed 0)", cmd.label()),
+                                    );
+                                }
+                                ControlCommand::RequestControl => {}
                             }
-                            let moving = state.lock().unwrap().data.speed_kmh() > 0.01;
-                            if moving {
-                                send_control(state, &peripheral, &control, cmd).await;
-                                pending_speed = None;
-                            } else {
-                                pending_speed = Some(kmh);
-                                state::push_event(state, format!("Target speed {kmh:.1} km/h queued — applies when the belt moves"));
+                        } else {
+                            match cmd {
+                                ControlCommand::SetTargetSpeed(kmh) => {
+                                    let (min, max) = speed_bounds(state);
+                                    let kmh = kmh.clamp(min, max);
+                                    {
+                                        let mut st = state.lock().unwrap();
+                                        st.target_speed = kmh;
+                                        st.target_user_set = true;
+                                    }
+                                    let moving = state.lock().unwrap().data.speed_kmh() > 0.01;
+                                    if moving {
+                                        send_control(state, &peripheral, &control, cmd).await;
+                                        pending_speed = None;
+                                    } else {
+                                        pending_speed = Some(kmh);
+                                        state::push_event(state, format!("Target speed {kmh:.1} km/h queued — applies when the belt moves"));
+                                    }
+                                }
+                                ControlCommand::StartOrResume => {
+                                    send_control(state, &peripheral, &control, cmd).await;
+                                    let target = state.lock().unwrap().target_speed;
+                                    pending_speed = Some(target);
+                                }
+                                other => {
+                                    send_control(state, &peripheral, &control, other).await;
+                                }
                             }
-                        }
-                        ControlCommand::StartOrResume => {
-                            send_control(state, &peripheral, &control, cmd).await;
-                            let target = state.lock().unwrap().target_speed;
-                            pending_speed = Some(target);
-                        }
-                        other => {
-                            send_control(state, &peripheral, &control, other).await;
                         }
                     },
                 }
@@ -549,19 +683,77 @@ async fn connected_loop(
                     state::push_event(state, "Notification stream ended");
                     break;
                 };
-                if note.uuid == treadmill.uuid {
-                    match TreadmillData::parse(&note.value) {
-                        Ok(data) => {
-                            let moving = data.speed_kmh() > 0.01;
+                if Some(note.uuid) == vendor_notify.as_ref().map(|c| c.uuid) {
+                    let b = &note.value;
+                    if b.first() == Some(&0x08) {
+                        // Pad asks for the unlock frame; reply with unlock + speed limit query.
+                        if let Some(vw) = &vendor_write {
+                            let _ = write_vendor(&peripheral, vw, &VENDOR_UNLOCK).await;
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let _ = write_vendor(&peripheral, vw, &VENDOR_SPEED_QUERY).await;
+                            tracing::debug!("vendor unlock frame sent");
+                        }
+                    } else if !b.is_empty() {
+                        if !vendor_unlocked {
+                            vendor_unlocked = true;
                             {
                                 let mut st = state.lock().unwrap();
-                                let live_speed = data.speed_kmh();
+                                st.vendor_control = true;
+                                st.control_probed = true;
+                            }
+                            state::push_event(state, "ESLinker vendor link unlocked — control ready");
+                        }
+                        match b[0] {
+                            0xE0 if b.len() >= 3 => tracing::debug!("vendor speed frame raw={}", b[2]),
+                            0xE1 if b.len() >= 3 => tracing::debug!("vendor incline frame raw={}", b[2]),
+                            0x05 => tracing::debug!("vendor status frame: {:02x?}", b),
+                            _ => {}
+                        }
+                    }
+                } else if note.uuid == treadmill.uuid {
+                    match TreadmillData::parse(&note.value) {
+                        Ok(data) => {
+                            let live_speed = data.speed_kmh();
+                            let moving = live_speed > 0.01;
+                            {
+                                let mut st = state.lock().unwrap();
                                 if !st.target_user_set && live_speed > 0.01 {
                                     // Follow the belt's current speed until the user picks a target.
                                     st.target_speed = live_speed;
                                 }
                                 st.data = data;
                                 st.last_notification = Some(Instant::now());
+                            }
+                            if vendor_mode {
+                                if moving {
+                                    zero_since = None;
+                                    if !vendor_send_enabled && !vendor_user_halted {
+                                        vendor_send_enabled = true;
+                                        vendor_last_keepalive = Instant::now() - Duration::from_secs(1);
+                                        state::push_event(
+                                            state,
+                                            format!("Belt running at {live_speed:.1} km/h — vendor keepalive tracking"),
+                                        );
+                                    }
+                                } else if vendor_send_enabled {
+                                    let expired = match zero_since {
+                                        None => {
+                                            zero_since = Some(Instant::now());
+                                            false
+                                        }
+                                        Some(t) => t.elapsed() >= Duration::from_secs(2),
+                                    };
+                                    if expired {
+                                        zero_since = None;
+                                        vendor_send_enabled = false;
+                                        vendor_user_halted = true;
+                                        {
+                                            let mut st = state.lock().unwrap();
+                                            st.target_user_set = false;
+                                        }
+                                        state::push_event(state, "Belt stopped externally — vendor keepalive paused");
+                                    }
+                                }
                             }
                             if moving {
                                 if let Some(target) = pending_speed.take() {
@@ -679,6 +871,31 @@ async fn write_raw(peripheral: &Peripheral, characteristic: &Characteristic, byt
         .write(characteristic, bytes, write_type_for(characteristic))
         .await
         .with_context(|| format!("write to {}", characteristic.uuid))
+}
+
+/// Write to the ESLinker vendor command characteristic (FFF2), preferring
+/// write-without-response like the Besyfit app.
+async fn write_vendor(peripheral: &Peripheral, characteristic: &Characteristic, bytes: &[u8]) -> Result<()> {
+    let write_type = if characteristic
+        .properties
+        .contains(CharPropFlags::WRITE_WITHOUT_RESPONSE)
+    {
+        WriteType::WithoutResponse
+    } else {
+        WriteType::WithResponse
+    };
+    peripheral
+        .write(characteristic, bytes, write_type)
+        .await
+        .with_context(|| format!("vendor write to {}", characteristic.uuid))
+}
+
+/// Convert km/h to the vendor protocol's speed byte.
+///
+/// The pad travels in 0.1 mph steps (1 mph = 1.6 km/h in its firmware), so the
+/// Besyfit app sends `round(kmh * 0.62137 * 10)`: 3.2 km/h -> 20 (2.0 mph).
+fn vendor_speed_raw(kmh: f64) -> u8 {
+    (kmh * 0.62137 * 10.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// Build the Huawei/ESLinker FTMS unlock frame from the device name suffix.
