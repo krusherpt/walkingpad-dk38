@@ -223,6 +223,75 @@ class HttpBridgeTests(unittest.TestCase):
             finally:
                 bridge.close()
 
+    def test_sessions_endpoint_serves_completed_and_active(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions_path = Path(tmp) / "sessions.jsonl"
+            active_path = Path(tmp) / "active.json"
+            legacy = {
+                "started_at": "2026-12-25T07:00:00-05:00",
+                "ended_at": "2026-12-25T07:10:00-05:00",
+                "elapsed_s": 600,
+                "distance_m": 800,
+                "energy_kcal": 40,
+                "avg_speed_kmh": 3.2,
+                "max_speed_kmh": 3.2,
+            }
+            full = {
+                "id": "wp-2",
+                "profile_id": "alice",
+                "activity": "treadmill walk",
+                "started_at": "2026-12-25T08:00:00-05:00",
+                "ended_at": "2026-12-25T08:20:00-05:00",
+                "elapsed_s": 1200,
+                "distance_m": 1600,
+                "energy_kcal": 80,
+                "avg_speed_kmh": 3.2,
+                "max_speed_kmh": 3.4,
+                "notes": "felt good",
+                "tags": ["morning"],
+            }
+            sessions_path.write_text(json.dumps(legacy) + "\n" + json.dumps(full) + "\n")
+            active_path.write_text(
+                json.dumps(
+                    {
+                        "started_at": "2026-12-25T09:00:00-05:00",
+                        "ended_at": "2026-12-25T09:02:00-05:00",
+                        "elapsed_s": 120,
+                        "distance_m": 100,
+                        "energy_kcal": 5,
+                        "max_speed_kmh": 3.2,
+                    }
+                )
+            )
+            bridge = Bridge("--sessions-file", str(sessions_path))
+            try:
+                code, body = bridge.request("GET", "/sessions")
+                self.assertEqual(code, 200)
+                self.assertEqual(body["count"], 2)
+                first, second = body["sessions"]
+                self.assertTrue(first["id"].startswith("wp-"))
+                self.assertEqual(first["profile_id"], "default")
+                self.assertEqual(first["activity"], "walking")
+                self.assertEqual(first["notes"], "")
+                self.assertEqual(second["id"], "wp-2")
+                self.assertEqual(second["profile_id"], "alice")
+                self.assertEqual(second["notes"], "felt good")
+                self.assertEqual(second["tags"], ["morning"])
+
+                self.assertIsNotNone(body["active"])
+                self.assertTrue(body["active"]["in_progress"])
+                self.assertTrue(body["active"]["id"].startswith("wp-"))
+                self.assertEqual(body["active"]["profile_id"], "default")
+
+                code, filtered = bridge.request(
+                    "GET", "/sessions?since=2026-12-25T07:30:00-05:00"
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(filtered["count"], 1)
+                self.assertEqual(filtered["sessions"][0]["id"], "wp-2")
+            finally:
+                bridge.close()
+
     def test_token_file(self) -> None:
         with tempfile.NamedTemporaryFile("w", suffix=".token", delete=False) as handle:
             handle.write("file-token-456\n")

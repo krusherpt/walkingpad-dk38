@@ -3,6 +3,7 @@ mod discord;
 mod ftms;
 mod history;
 mod plugins;
+mod profiles;
 mod state;
 mod tray;
 mod ui;
@@ -78,6 +79,10 @@ struct Cli {
     /// Disable belt control (telemetry + Discord tracking only)
     #[arg(long, conflicts_with = "control")]
     no_control: bool,
+
+    /// Initial GUI view: `dashboard`, `history` or `profiles`
+    #[arg(long, default_value = "dashboard")]
+    view: String,
 }
 
 fn main() -> Result<()> {
@@ -123,6 +128,10 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
+    {
+        let store = profiles::ProfileStore::load_or_default();
+        state.lock().unwrap().active_profile_id = store.active_id.clone();
+    }
     let (tx, rx) = unbounded_channel::<BleCommand>();
     rt.spawn(ble::run(
         state.clone(),
@@ -259,6 +268,7 @@ fn main() -> Result<()> {
     let ui_state = state.clone();
     let ui_tx = tx.clone();
     let ui_selector = selector.clone();
+    let ui_view = cli.view.clone();
     let result = eframe::run_native(
         "WalkingPad DK-38",
         native_options,
@@ -268,6 +278,7 @@ fn main() -> Result<()> {
                 ui_state.clone(),
                 ui_tx.clone(),
                 ui_selector.clone(),
+                &ui_view,
             )))
         }),
     );

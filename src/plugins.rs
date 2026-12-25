@@ -426,6 +426,7 @@ fn build_state_message(snap: &PadState) -> (String, String) {
     let energy_kcal = snap.data.total_energy_kcal;
     let today_distance_m = snap.today_distance_m;
     let today_elapsed_s = snap.today_elapsed_s;
+    let profile_id = snap.active_profile_id.clone();
     let target = (snap.target_speed * 10.0).round() / 10.0;
     let speed_range = snap
         .speed_range
@@ -443,7 +444,7 @@ fn build_state_message(snap: &PadState) -> (String, String) {
         .map(|r| [round1(units::kmh_to_mph(r.min_kmh)), round1(units::kmh_to_mph(r.max_kmh))]);
 
     let key = format!(
-        "{connected}|{control_ready}|{speed:.1}|{distance_m:?}|{elapsed_s:?}|{energy_kcal:?}|{today_distance_m}|{today_elapsed_s}|{target:.1}|{speed_range:?}"
+        "{connected}|{control_ready}|{profile_id}|{speed:.1}|{distance_m:?}|{elapsed_s:?}|{energy_kcal:?}|{today_distance_m}|{today_elapsed_s}|{target:.1}|{speed_range:?}"
     );
 
     let state_name = match snap.connection {
@@ -466,6 +467,7 @@ fn build_state_message(snap: &PadState) -> (String, String) {
         "energy_kcal": energy_kcal,
         "today_distance_m": today_distance_m,
         "today_elapsed_s": today_elapsed_s,
+        "profile_id": profile_id,
         "target_speed_kmh": target,
         "speed_range_kmh": speed_range,
         "speed_mph": speed_mph,

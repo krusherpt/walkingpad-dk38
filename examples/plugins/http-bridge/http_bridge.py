@@ -33,9 +33,11 @@ import os
 import secrets
 import sys
 import threading
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 MAX_BODY_BYTES = 64 * 1024
 KM_PER_MILE = 1.609344
@@ -47,6 +49,7 @@ _stdout_lock = threading.Lock()
 _allow_control = False
 _token: str | None = None
 _server: ThreadingHTTPServer | None = None
+_sessions_path: Path | None = None
 
 
 def send_command(payload: dict[str, Any]) -> None:
@@ -55,6 +58,84 @@ def send_command(payload: dict[str, Any]) -> None:
     with _stdout_lock:
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
+
+
+def default_sessions_path() -> Path:
+    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return base / "walkingpad-dk38" / "sessions.jsonl"
+
+
+def parse_rfc3339(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def derive_session_id(record: dict[str, Any]) -> str:
+    if record.get("id"):
+        return str(record["id"])
+    started = parse_rfc3339(record.get("started_at"))
+    if started is not None:
+        return f"wp-{int(started.timestamp() * 1000)}"
+    return f"wp-{record.get('started_at', '')}"
+
+
+def normalize_session(record: dict[str, Any]) -> dict[str, Any]:
+    record["id"] = derive_session_id(record)
+    record.setdefault("profile_id", "default")
+    record.setdefault("activity", "walking")
+    record.setdefault("notes", "")
+    record.setdefault("tags", [])
+    return record
+
+
+def load_session_file(path: Path, since: str | None = None) -> list[dict[str, Any]]:
+    """Load completed sessions from the host's sessions.jsonl (newest last)."""
+    try:
+        raw = path.read_text()
+    except OSError:
+        return []
+    since_dt = parse_rfc3339(since) if since else None
+    sessions: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        normalize_session(record)
+        if since_dt is not None:
+            ended = parse_rfc3339(record.get("ended_at"))
+            if ended is not None and ended < since_dt:
+                continue
+        sessions.append(record)
+
+    def sort_key(record: dict[str, Any]) -> float:
+        started = parse_rfc3339(record.get("started_at"))
+        return started.timestamp() if started is not None else 0.0
+
+    sessions.sort(key=sort_key)
+    return sessions
+
+
+def load_active_session(path: Path) -> dict[str, Any] | None:
+    active_path = path.with_name("active.json")
+    try:
+        record = json.loads(active_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    normalize_session(record)
+    record["in_progress"] = True
+    return record
 
 
 def is_loopback(host: str) -> bool:
@@ -187,11 +268,26 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._reject_unauthorized()
             return
-        path = self.path.split("?", 1)[0]
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
         if path == "/activity":
             with _lock:
                 snapshot = dict(_state)
             self._json(200, snapshot)
+        elif path == "/sessions":
+            sessions_path = _sessions_path or default_sessions_path()
+            since = query.get("since", [None])[0]
+            sessions = load_session_file(sessions_path, since)
+            active = load_active_session(sessions_path)
+            self._json(
+                200,
+                {
+                    "sessions": sessions,
+                    "count": len(sessions),
+                    "active": active,
+                },
+            )
         elif path == "/":
             self._json(
                 200,
@@ -201,6 +297,7 @@ class Handler(BaseHTTPRequestHandler):
                     "auth_required": _token is not None,
                     "endpoints": {
                         "GET /activity": "latest pad state (SI: speed_kmh, distance_m, distance_km, elapsed_s, energy_kcal, today_distance_m, today_elapsed_s; imperial: speed_mph, distance_mi, today_distance_mi)",
+                        "GET /sessions": "completed walking sessions (sessions.jsonl) plus the active session; optional ?since=<rfc3339>; intended for Health Connect / Samsung Health sync",
                         "POST /command": "forward a control command (only with --allow-control and control_ready)",
                     },
                 },
@@ -290,7 +387,7 @@ def stdin_loop() -> None:
 
 
 def main() -> int:
-    global _allow_control, _token, _server
+    global _allow_control, _token, _server, _sessions_path
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--host",
@@ -298,6 +395,11 @@ def main() -> int:
         help="bind address (default 0.0.0.0 for LAN; use 127.0.0.1 for localhost only)",
     )
     parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument(
+        "--sessions-file",
+        default="",
+        help="sessions.jsonl path served at /sessions (default ~/.local/share/walkingpad-dk38/sessions.jsonl)",
+    )
     parser.add_argument("--token", default="", help="require this bearer token")
     parser.add_argument(
         "--token-file", default="", help="read the bearer token from a file"
@@ -314,6 +416,9 @@ def main() -> int:
     )
     args = parser.parse_args()
     _allow_control = args.allow_control
+    _sessions_path = (
+        Path(args.sessions_file).expanduser() if args.sessions_file else default_sessions_path()
+    )
     _token = resolve_token(args)
     token_path: Path | None = None
     if _token is None and not is_loopback(args.host) and not args.insecure:

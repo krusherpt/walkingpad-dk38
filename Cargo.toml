@@ -25,7 +25,7 @@ serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = "1.30.0"
+uuid = { version = "1.30.0", features = ["v4"] }
 
 [profile.release]
 opt-level = 2

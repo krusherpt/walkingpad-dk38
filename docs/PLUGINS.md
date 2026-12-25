@@ -58,6 +58,7 @@ On change and every 5 s (heartbeat):
   "energy_kcal": 92,
   "today_distance_m": 2450,
   "today_elapsed_s": 2100,
+  "profile_id": "default",
   "target_speed_kmh": 3.2,
   "speed_range_kmh": [0.5, 4.0],
   "speed_mph": 2.0,
@@ -75,6 +76,7 @@ On change and every 5 s (heartbeat):
 - `today_distance_m` / `today_elapsed_s` are today's persisted totals (completed
   sessions in `~/.local/share/walkingpad-dk38/sessions.jsonl` plus the active
   session persisted in `active.json`, attributed to its last observation day).
+- `profile_id` is the active profile stamped onto new walking sessions.
 - `control_ready` is `true` when connected and belt control is enabled for this
   run (`--control` in headless mode, or the GUI). In the GUI the vendor link is
   engaged lazily on the first control command; on the tested ESLinker pad that
@@ -146,6 +148,11 @@ Security defaults:
 Endpoints:
 
 - `GET /activity` – latest JSON state.
+- `GET /sessions` – completed sessions from `sessions.jsonl` plus the
+  in-progress session under `active`; supports `?since=<rfc3339>` (filters by
+  `ended_at`). Each session includes `id`, `profile_id`, `activity`, `notes`,
+  `tags`, timestamps, duration, distance, energy and avg/max speed. This is the
+  endpoint used by the Health Connect companion.
 - `POST /command` (only with `--allow-control` and host `control_ready`) –
   forward `{"cmd":"pause"}`, `{"cmd":"set_speed","kmh":3.0}` (or `"mph":2.0`),
   etc. to the host.
@@ -159,6 +166,12 @@ network. Read `speed_mph`, `distance_mi`, `elapsed_s`, `today_distance_mi`,
 `energy_kcal`, `connected` and `control_ready`; format `elapsed_s` as
 `H:MM:SS`. A future plugin can replace the HTTP bridge with a direct Bluetooth
 or phone-bridge transport - the host treats all plugins identically.
+
+Samsung Health integration: Samsung Health syncs bidirectionally with Android
+Health Connect, so the companion app in `android/health-connect-sync/` writes
+`ExerciseSessionRecord`, `DistanceRecord` and `TotalCaloriesBurnedRecord` from
+`GET /sessions` into Health Connect; Samsung Health retrieves them. See
+`android/health-connect-sync/README.md`.
 
 Run the bridge integration tests with:
 

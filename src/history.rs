@@ -27,8 +27,22 @@ const TICK: Duration = Duration::from_millis(500);
 const OFFLINE_TICKS_BEFORE_END: u32 = 10;
 const ACTIVE_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+fn default_activity() -> String {
+    "walking".to_string()
+}
+
+fn default_profile_id() -> String {
+    "default".to_string()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionRecord {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default = "default_profile_id")]
+    pub profile_id: String,
+    #[serde(default = "default_activity")]
+    pub activity: String,
     pub started_at: String,
     pub ended_at: String,
     pub elapsed_s: u32,
@@ -36,10 +50,18 @@ pub struct SessionRecord {
     pub energy_kcal: u32,
     pub avg_speed_kmh: f64,
     pub max_speed_kmh: f64,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ActiveFile {
+    #[serde(default = "default_profile_id")]
+    profile_id: String,
+    #[serde(default = "default_activity")]
+    activity: String,
     started_at: String,
     ended_at: String,
     elapsed_s: u32,
@@ -49,10 +71,16 @@ struct ActiveFile {
     last_elapsed: u32,
     last_distance: u32,
     last_energy: u32,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 struct Active {
+    profile_id: String,
+    activity: String,
     started_at: DateTime<Local>,
     ended_at: DateTime<Local>,
     elapsed_s: u32,
@@ -62,6 +90,8 @@ struct Active {
     last_elapsed: u32,
     last_distance: u32,
     last_energy: u32,
+    notes: String,
+    tags: Vec<String>,
 }
 
 impl Active {
@@ -73,9 +103,16 @@ impl Active {
         distance: u32,
         energy: u32,
         speed_kmh: f64,
+        profile_id: String,
     ) -> Self {
         let started_at = now - chrono::Duration::seconds(elapsed as i64);
         Self {
+            profile_id: if profile_id.is_empty() {
+                default_profile_id()
+            } else {
+                profile_id
+            },
+            activity: default_activity(),
             started_at,
             ended_at: now,
             elapsed_s: elapsed,
@@ -85,6 +122,8 @@ impl Active {
             last_elapsed: elapsed,
             last_distance: distance,
             last_energy: energy,
+            notes: String::new(),
+            tags: Vec::new(),
         }
     }
 
@@ -121,6 +160,9 @@ impl Active {
             0.0
         };
         SessionRecord {
+            id: format!("wp-{}", self.started_at.timestamp_millis()),
+            profile_id: self.profile_id.clone(),
+            activity: self.activity.clone(),
             started_at: self.started_at.to_rfc3339(),
             // Use the last observation time, not the detection time, so a
             // session resumed on a later day is attributed to the day it ran.
@@ -130,11 +172,15 @@ impl Active {
             energy_kcal: self.energy_kcal,
             avg_speed_kmh,
             max_speed_kmh: self.max_speed_kmh,
+            notes: self.notes.clone(),
+            tags: self.tags.clone(),
         }
     }
 
     fn to_file(&self) -> ActiveFile {
         ActiveFile {
+            profile_id: self.profile_id.clone(),
+            activity: self.activity.clone(),
             started_at: self.started_at.to_rfc3339(),
             ended_at: self.ended_at.to_rfc3339(),
             elapsed_s: self.elapsed_s,
@@ -144,6 +190,8 @@ impl Active {
             last_elapsed: self.last_elapsed,
             last_distance: self.last_distance,
             last_energy: self.last_energy,
+            notes: self.notes.clone(),
+            tags: self.tags.clone(),
         }
     }
 
@@ -155,6 +203,16 @@ impl Active {
             .ok()?
             .with_timezone(&Local);
         Some(Self {
+            profile_id: if file.profile_id.is_empty() {
+                default_profile_id()
+            } else {
+                file.profile_id
+            },
+            activity: if file.activity.is_empty() {
+                default_activity()
+            } else {
+                file.activity
+            },
             started_at,
             ended_at,
             elapsed_s: file.elapsed_s,
@@ -164,6 +222,8 @@ impl Active {
             last_elapsed: file.last_elapsed,
             last_distance: file.last_distance,
             last_energy: file.last_energy,
+            notes: file.notes,
+            tags: file.tags,
         })
     }
 }
@@ -213,14 +273,28 @@ impl SessionTracker {
                 if reset {
                     let finished = self.active.take().map(|a| a.finish());
                     if has_activity(elapsed, distance, energy, speed) {
-                        self.active = Some(Active::start(now, elapsed, distance, energy, speed));
+                        self.active = Some(Active::start(
+                            now,
+                            elapsed,
+                            distance,
+                            energy,
+                            speed,
+                            snap.active_profile_id.clone(),
+                        ));
                     }
                     return finished;
                 }
                 active.update_from(now, elapsed, distance, energy, speed);
                 None
             } else if has_activity(elapsed, distance, energy, speed) {
-                self.active = Some(Active::start(now, elapsed, distance, energy, speed));
+                self.active = Some(Active::start(
+                    now,
+                    elapsed,
+                    distance,
+                    energy,
+                    speed,
+                    snap.active_profile_id.clone(),
+                ));
                 None
             } else {
                 None
@@ -457,6 +531,83 @@ pub fn load_today_totals(path: &Path, day: NaiveDate) -> (u32, u64) {
     (distance_m, elapsed_s)
 }
 
+/// Stable id for a session record (derives from `started_at` for old records).
+pub fn record_id(rec: &SessionRecord) -> String {
+    if !rec.id.is_empty() {
+        return rec.id.clone();
+    }
+    match parse_rfc3339(&rec.started_at) {
+        Some(started) => format!("wp-{}", started.timestamp_millis()),
+        None => format!("wp-{}", rec.started_at),
+    }
+}
+
+/// Load all completed sessions, filling defaults for records written by older
+/// versions (id, profile id, activity type).
+pub fn load_sessions(path: &Path) -> Vec<SessionRecord> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut sessions = Vec::new();
+    for line in raw.lines() {
+        let Ok(mut rec) = serde_json::from_str::<SessionRecord>(line) else {
+            continue;
+        };
+        rec.id = record_id(&rec);
+        if rec.profile_id.trim().is_empty() {
+            rec.profile_id = default_profile_id();
+        }
+        if rec.activity.trim().is_empty() {
+            rec.activity = default_activity();
+        }
+        sessions.push(rec);
+    }
+    sessions
+}
+
+/// Edit the activity type and notes of one completed session.
+pub fn update_session_meta(
+    path: &Path,
+    id: &str,
+    activity: &str,
+    notes: &str,
+) -> std::io::Result<bool> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let activity = if activity.trim().is_empty() {
+        default_activity()
+    } else {
+        activity.trim().to_string()
+    };
+    let mut updated = false;
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        if let Ok(mut rec) = serde_json::from_str::<SessionRecord>(line) {
+            if record_id(&rec) == id || rec.started_at == id {
+                rec.id = record_id(&rec);
+                rec.profile_id = if rec.profile_id.trim().is_empty() {
+                    default_profile_id()
+                } else {
+                    rec.profile_id.clone()
+                };
+                rec.activity = activity.clone();
+                rec.notes = notes.to_string();
+                lines.push(serde_json::to_string(&rec).map_err(std::io::Error::other)?);
+                updated = true;
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+    }
+    if updated {
+        rewrite_records(path, &lines)?;
+    }
+    Ok(updated)
+}
+
 pub struct HistoryHandle {
     stop: Option<oneshot::Sender<()>>,
     join: Option<JoinHandle<()>>,
@@ -624,7 +775,8 @@ mod tests {
         let mut tracker = SessionTracker::default();
 
         // Joining mid-session records the full pad counters, not just deltas.
-        let s = snap(ConnectionState::Connected, 100, 90, 3, 3.0);
+        let mut s = snap(ConnectionState::Connected, 100, 90, 3, 3.0);
+        s.active_profile_id = "alice".to_string();
         assert!(tracker.update(&s, now).is_none());
         assert_eq!(tracker.active_totals(), (90, 100));
 
@@ -648,6 +800,9 @@ mod tests {
         assert_eq!(rec.energy_kcal, 4);
         assert_eq!(rec.max_speed_kmh, 3.2);
         assert!((rec.avg_speed_kmh - 3.24).abs() < 1e-6);
+        assert_eq!(rec.profile_id, "alice");
+        assert!(rec.id.starts_with("wp-"));
+        assert_eq!(rec.activity, "walking");
         assert_eq!(tracker.active_totals(), (0, 0));
 
         // Walk briefly, then disconnect; session ends after the grace ticks.
@@ -738,6 +893,7 @@ mod tests {
             energy_kcal: 1,
             avg_speed_kmh: 3.0,
             max_speed_kmh: 3.2,
+            ..Default::default()
         };
         append_record(&path, &make(yesterday, 700, 500)).unwrap();
         append_record(&path, &make(now, 120, 90)).unwrap();
@@ -747,6 +903,35 @@ mod tests {
         assert_eq!(load_today_totals(&path, yesterday.date_naive()), (700, 500));
         let raw = fs::read_to_string(&path).unwrap();
         assert_eq!(raw.lines().count(), 3);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_and_edit_session_metadata() {
+        let base = temp_base("metadata");
+        let path = base.join("sessions.jsonl");
+        let now = Local::now();
+        let legacy = format!(
+            r#"{{"started_at":"{}","ended_at":"{}","elapsed_s":60,"distance_m":53,"energy_kcal":4,"avg_speed_kmh":3.18,"max_speed_kmh":3.2}}"#,
+            now.to_rfc3339(),
+            now.to_rfc3339()
+        );
+        fs::create_dir_all(&base).unwrap();
+        fs::write(&path, format!("{legacy}\n")).unwrap();
+
+        let sessions = load_sessions(&path);
+        assert_eq!(sessions.len(), 1);
+        let id = sessions[0].id.clone();
+        assert!(id.starts_with("wp-"));
+        assert_eq!(sessions[0].profile_id, "default");
+        assert_eq!(sessions[0].activity, "walking");
+        assert_eq!(sessions[0].notes, "");
+
+        assert!(update_session_meta(&path, &id, "treadmill walk", "felt good").unwrap());
+        let sessions = load_sessions(&path);
+        assert_eq!(sessions[0].activity, "treadmill walk");
+        assert_eq!(sessions[0].notes, "felt good");
+        assert!(!update_session_meta(&path, "missing", "x", "y").unwrap());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -764,6 +949,7 @@ mod tests {
             energy_kcal: 2,
             avg_speed_kmh: 3.0,
             max_speed_kmh: 3.2,
+            ..Default::default()
         };
         append_record(&path, &partial).unwrap();
 
@@ -777,6 +963,7 @@ mod tests {
             energy_kcal: 4,
             avg_speed_kmh: 3.18,
             max_speed_kmh: 3.2,
+            ..Default::default()
         };
         let outcome = upsert_record(&path, &full).unwrap();
         assert_eq!(outcome.replaced, Some(partial.clone()));
@@ -796,6 +983,7 @@ mod tests {
             energy_kcal: 4,
             avg_speed_kmh: 3.18,
             max_speed_kmh: 3.2,
+            ..Default::default()
         };
         let outcome = upsert_record(&path, &other).unwrap();
         assert_eq!(outcome.replaced, None);

@@ -10,6 +10,12 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 - **Discord Rich Presence**: current speed, distance and session timer
 - External **plugin system** (example: HTTP bridge for a Samsung Galaxy Watch)
 - **Session history** (JSONL) and live "Today" distance/time totals
+- **Profiles + history GUI**: separate profiles (weight/height/age/sex, daily
+  goals), per-profile stats, editable session activity/notes, searchable
+  history, and persisted active-session tracking across restarts
+- **Samsung Health integration** via Android Health Connect: companion Android
+  app (`android/health-connect-sync/`) syncs completed sessions to Health
+  Connect, which Samsung Health syncs bidirectionally
 - **Imperial display** (mph, miles, min/mi) in the GUI, tray, Discord, CLI and
   event log, matching the pad's native units; JSON/plugin state includes both
   SI and imperial fields
@@ -32,6 +38,13 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 - Session history (JSONL), today totals and vendor-speed metric integration:
   implemented with unit tests; vendor control mode metric integration still
   needs a live belt-control session to confirm end-to-end.
+- Profiles, History/Profiles GUI views, session notes/activity editing and
+  `/sessions` bridge endpoint: verified live in the GUI (dashboard, profiles and
+  history views captured) and with Rust/Python tests.
+- Android Health Connect companion (`android/health-connect-sync/`): complete
+  Kotlin source and setup docs, not compiled here because this workstation has
+  no Android SDK. Samsung Health's Health Connect sync path is documented in
+  that folder's README.
 
 > [!IMPORTANT]
 > ## AI use disclaimer
@@ -103,10 +116,19 @@ flowchart LR
 - **History** (`src/history.rs`): records completed walking sessions as JSON
   Lines while connected and publishes today's totals in shared state (shown in
   the GUI header and plugin snapshots).
-- **GUI** (`src/ui.rs`): egui/eframe dark dashboard with live tiles, controls,
-  device info, Discord status, plugin list and an event log. The first control
-  command asks for confirmation because engaging the vendor link stops/resets
-  the current belt session.
+- **Profiles** (`src/profiles.rs`): persistent profiles
+  (`~/.config/walkingpad-dk38/profiles.json`) with weight/height/birth
+  year/sex, daily time and distance goals, and notes. The active profile id is
+  stamped on new sessions; the GUI edits body metrics in imperial units and
+  shows BMI/age.
+- **GUI** (`src/ui.rs`): egui/eframe dark dashboard with **Dashboard**,
+  **History** and **Profiles** tabs, live tiles, controls, device info, Discord
+  status, plugin list and an event log. History shows the in-progress session,
+  completed sessions (date/time, duration, distance, avg/max speed, kcal,
+  profile, activity, notes) with search/filter and an Edit dialog for activity
+  and notes. Profiles shows today's goal progress, all-time totals and the
+  profile editor. The first control command asks for confirmation because
+  engaging the vendor link stops/resets the current belt session.
 
 ## Build and run
 
@@ -145,6 +167,7 @@ cargo build --release
 | `--no-auto-connect` | off | Wait for the GUI Connect button |
 | `--control` | off in `--headless` | Allow belt control in headless mode (engages on first command/plugin command) |
 | `--no-control` | off | Force read-only mode (telemetry + Discord only) |
+| `--view <view>` | `dashboard` | Initial GUI tab: `dashboard`, `history`, or `profiles` |
 | `--command <cmd>` | `WALKINGPAD_COMMAND` | One-shot control (`start`, `pause`, `stop`, `speed=2.0` (mph), `speed=live`), then exit |
 
 `--command speed=<mph>` takes the speed in mph (the pad's native display unit)
@@ -252,6 +275,35 @@ messages keep the canonical SI fields (`speed_kmh`, `distance_m`, ...) and
 include imperial fields (`speed_mph`, `distance_mi`, `today_distance_mi`,
 `target_speed_mph`, `speed_range_mph`).
 
+The bridge also serves completed sessions at `GET /sessions` (optional
+`?since=<rfc3339>`) with the in-progress session under `active`; the Android
+Health Connect companion uses that endpoint.
+
+### Samsung Health integration
+
+Samsung Health synchronises with Android **Health Connect** in both directions
+since version 6.22.5: apps can write Health Connect records and Samsung Health
+retrieves them ([Samsung Developer](https://developer.samsung.com/health/blog/en/accessing-samsung-health-data-through-health-connect),
+[Health Connect workouts](https://developer.android.com/health-and-fitness/health-connect/experiences/workouts)).
+
+`android/health-connect-sync/` is a small companion app that polls
+`GET /sessions` from the desktop bridge and writes, for each completed session:
+
+- `ExerciseSessionRecord` (walking, start/end, title/notes)
+- `DistanceRecord`
+- `TotalCaloriesBurnedRecord`
+
+Records use deterministic `clientRecordId`s (`wp-ex-<id>`, `wp-dist-<id>`,
+`wp-cal-<id>`) and a fresh version so re-sync updates instead of duplicating.
+Enable **Samsung Health → Settings → Health Connect** on the phone, build and
+install the companion app, enter the desktop bridge URL
+(`http://192.168.1.29:8787`) and the token from
+`~/.config/walkingpad-dk38/bridge-token`, grant Health Connect write
+permissions, and tap **Sync**. See
+[`android/health-connect-sync/README.md`](android/health-connect-sync/README.md)
+for build/setup details. The Android project is unbuilt on this workstation
+(no Android SDK); the desktop `/sessions` endpoint it consumes is tested.
+
 ## systemd user unit (headless)
 
 `contrib/walkingpad-dk38.service`:
@@ -274,6 +326,7 @@ src/ftms.rs     FTMS decode/encode + vendor metric integration + tests
 src/ble.rs      scan/connect/subscribe/control
 src/state.rs    shared PadState
 src/history.rs  JSONL session history + today totals + tests
+src/profiles.rs persistent profiles (body metrics, goals) + tests
 src/units.rs    imperial display conversions (mph, miles) + tests
 src/discord.rs  Discord IPC Rich Presence
 src/plugins.rs  plugin host + tests
@@ -283,6 +336,7 @@ src/main.rs     CLI, tasks, headless/one-shot modes
 contrib/        systemd unit, desktop entry, install script
 docs/PLUGINS.md plugin protocol
 examples/plugins/http-bridge/  watch/LAN bridge example
+android/health-connect-sync/   Health Connect → Samsung Health companion
 .github/workflows/ci.yml      clippy + tests + release build
 ```
 
@@ -292,7 +346,7 @@ Completed sessions are appended to
 `~/.local/share/walkingpad-dk38/sessions.jsonl` (one JSON object per line):
 
 ```json
-{"started_at":"2026-12-25T12:02:28+01:00","ended_at":"2026-12-25T12:17:00+01:00","elapsed_s":872,"distance_m":775,"energy_kcal":50,"avg_speed_kmh":3.2,"max_speed_kmh":3.2}
+{"id":"wp-1766660000000","profile_id":"default","activity":"walking","started_at":"2026-12-25T12:02:28+01:00","ended_at":"2026-12-25T12:17:00+01:00","elapsed_s":872,"distance_m":775,"energy_kcal":50,"avg_speed_kmh":3.2,"max_speed_kmh":3.2,"notes":"felt good","tags":[]}
 ```
 
 Sessions use the pad's cumulative FTMS counters (`elapsed_s`, distance, energy),
@@ -308,6 +362,8 @@ messages as `today_distance_m` / `today_elapsed_s`. Energy in vendor-control
 mode is an estimate (`0.018 × km/h × seconds`).
 The GUI, tray, Discord activity, headless log and control messages display
 imperial units (mph, miles, min/mi); the JSONL file keeps canonical SI fields.
+Each session carries its profile id, activity type and notes; the GUI History
+tab edits activity/notes in place.
 
 ## License
 

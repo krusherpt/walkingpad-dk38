@@ -108,6 +108,8 @@ pub struct PadState {
     /// Today's walking totals from persisted history plus the active session.
     pub today_distance_m: u32,
     pub today_elapsed_s: u64,
+    /// Profile stamped onto newly recorded walking sessions.
+    pub active_profile_id: String,
     pub events: VecDeque<String>,
     pub error: Option<String>,
     pub discord: DiscordState,
@@ -132,6 +134,7 @@ impl Default for PadState {
             target_user_set: false,
             today_distance_m: 0,
             today_elapsed_s: 0,
+            active_profile_id: "default".to_string(),
             events: VecDeque::new(),
             error: None,
             discord: DiscordState::default(),
