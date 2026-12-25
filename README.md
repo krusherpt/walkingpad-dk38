@@ -44,10 +44,11 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 - Profiles, History/Profiles GUI views, session notes/activity editing and
   `/sessions` bridge endpoint: verified live in the GUI (dashboard, profiles and
   history views captured) and with Rust/Python tests.
-- Android Health Connect companion (`android/health-connect-sync/`): complete
-  Kotlin source and setup docs, not compiled here because this workstation has
-  no Android SDK. Samsung Health's Health Connect sync path is documented in
-  that folder's README.
+- Android Health Connect companion (`android/health-connect-sync/`): Kotlin
+  source and setup docs; debug APK builds successfully in GitHub Actions CI
+  (`android` job, artifact `walkingpad-health-sync-debug`). Not built locally
+  because this workstation has no Android SDK. Samsung Health's Health Connect
+  sync path is documented in that folder's README.
 
 > [!IMPORTANT]
 > ## AI use disclaimer
