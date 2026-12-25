@@ -464,6 +464,12 @@ async fn connected_loop(
     let mut vendor_user_halted = false;
     let mut vendor_last_keepalive = Instant::now() - Duration::from_secs(1);
     let mut vendor_last_raw: Option<u8> = None;
+    // Metrics integration for vendor-only telemetry (FTMS goes silent once the
+    // vendor handshake engages).
+    let mut vendor_last_speed_frame: Option<Instant> = None;
+    let mut vendor_elapsed_s = 0.0f64;
+    let mut vendor_distance_m = 0.0f64;
+    let mut vendor_energy_kcal = 0.0f64;
     let mut zero_since: Option<Instant> = None;
 
     if vendor_mode {
@@ -716,7 +722,16 @@ async fn connected_loop(
                                 let mut st = state.lock().unwrap();
                                 st.vendor_control = true;
                                 st.control_probed = true;
+                                // Handshake resets the pad session; restart local counters.
+                                st.data.speed_kmh = Some(0.0);
+                                st.data.total_distance_m = Some(0);
+                                st.data.elapsed_s = Some(0);
+                                st.data.total_energy_kcal = Some(0);
                             }
+                            vendor_last_speed_frame = None;
+                            vendor_elapsed_s = 0.0;
+                            vendor_distance_m = 0.0;
+                            vendor_energy_kcal = 0.0;
                             state::push_event(state, "ESLinker vendor link unlocked — control ready");
                         }
                         match b[0] {
@@ -724,11 +739,26 @@ async fn connected_loop(
                                 // Vendor speed frame: raw = mph * 10; convert to km/h.
                                 let kmh = (b[2] as f64 / 10.0) / 0.62137;
                                 tracing::debug!("vendor speed frame raw={} ({kmh:.2} km/h)", b[2]);
+                                let now = Instant::now();
                                 let mut st = state.lock().unwrap();
                                 st.data.speed_kmh = Some(kmh);
-                                st.last_notification = Some(Instant::now());
+                                st.last_notification = Some(now);
                                 if !st.target_user_set && kmh > 0.01 {
                                     st.target_speed = kmh;
+                                }
+                                if vendor_unlocked {
+                                    let dt = vendor_last_speed_frame
+                                        .map(|t| now.duration_since(t).as_secs_f64())
+                                        .unwrap_or(0.0);
+                                    vendor_last_speed_frame = Some(now);
+                                    ftms::apply_vendor_metrics(
+                                        &mut st.data,
+                                        &mut vendor_elapsed_s,
+                                        &mut vendor_distance_m,
+                                        &mut vendor_energy_kcal,
+                                        kmh,
+                                        dt,
+                                    );
                                 }
                             }
                             0xE1 if b.len() >= 3 => tracing::debug!("vendor incline frame raw={}", b[2]),
@@ -750,7 +780,7 @@ async fn connected_loop(
                                 st.data = data;
                                 st.last_notification = Some(Instant::now());
                             }
-                            if vendor_mode && allow_control {
+                            if vendor_mode && allow_control && vendor_unlocked {
                                 if moving {
                                     zero_since = None;
                                     if !vendor_send_enabled && !vendor_user_halted {

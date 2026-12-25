@@ -1,6 +1,7 @@
 mod ble;
 mod discord;
 mod ftms;
+mod history;
 mod plugins;
 mod state;
 mod tray;
@@ -135,6 +136,11 @@ fn main() -> Result<()> {
     let _discord_thread = discord::spawn_thread(state.clone());
     let mut plugin_host = plugin_directory(&cli)
         .map(|dir| plugins::PluginHost::start(state.clone(), tx.clone(), dir));
+    let history = if cli.command.is_none() {
+        Some(history::spawn(&rt, state.clone()))
+    } else {
+        None
+    };
 
     if let Some(command_text) = cli.command.clone() {
         let code = rt.block_on(async {
@@ -229,6 +235,9 @@ fn main() -> Result<()> {
                 } => {}
             }
         });
+        if let Some(history) = history {
+            history.stop_and_flush(&rt);
+        }
         shutdown_ble(&rt, &tx, &state);
         if let Some(host) = plugin_host.as_mut() {
             host.stop();
@@ -262,6 +271,9 @@ fn main() -> Result<()> {
         }),
     );
 
+    if let Some(history) = history {
+        history.stop_and_flush(&rt);
+    }
     shutdown_ble(&rt, &tx, &state);
     if let Some(host) = plugin_host.as_mut() {
         host.stop();

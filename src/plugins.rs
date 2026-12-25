@@ -416,13 +416,15 @@ fn build_state_message(snap: &PadState) -> (String, String) {
         .unwrap_or_default()
         .as_millis() as u64;
     let connected = snap.connection == ConnectionState::Connected;
-    let control_ready = connected && snap.control_probed && (snap.control_held || snap.vendor_control);
+    let control_ready = connected && snap.control_allowed;
     let speed = (snap.data.speed_kmh() * 10.0).round() / 10.0;
     let distance_m = snap.data.total_distance_m;
     let distance_km = distance_m
         .map(|m| (m as f64 / 1000.0 * 1000.0).round() / 1000.0);
     let elapsed_s = snap.data.elapsed_s;
     let energy_kcal = snap.data.total_energy_kcal;
+    let today_distance_m = snap.today_distance_m;
+    let today_elapsed_s = snap.today_elapsed_s;
     let target = (snap.target_speed * 10.0).round() / 10.0;
     let speed_range = snap
         .speed_range
@@ -430,7 +432,7 @@ fn build_state_message(snap: &PadState) -> (String, String) {
         .map(|r| [r.min_kmh, r.max_kmh]);
 
     let key = format!(
-        "{connected}|{control_ready}|{speed:.1}|{distance_m:?}|{elapsed_s:?}|{energy_kcal:?}|{target:.1}|{speed_range:?}"
+        "{connected}|{control_ready}|{speed:.1}|{distance_m:?}|{elapsed_s:?}|{energy_kcal:?}|{today_distance_m}|{today_elapsed_s}|{target:.1}|{speed_range:?}"
     );
 
     let state_name = match snap.connection {
@@ -451,6 +453,8 @@ fn build_state_message(snap: &PadState) -> (String, String) {
         "distance_km": distance_km,
         "elapsed_s": elapsed_s,
         "energy_kcal": energy_kcal,
+        "today_distance_m": today_distance_m,
+        "today_elapsed_s": today_elapsed_s,
         "target_speed_kmh": target,
         "speed_range_kmh": speed_range,
         "timestamp_ms": now_ms,
@@ -525,6 +529,8 @@ mod tests {
             control_probed: true,
             vendor_control: true,
             target_speed: 3.2,
+            today_distance_m: 2450,
+            today_elapsed_s: 2100,
             data: TreadmillData {
                 speed_kmh: Some(3.2),
                 total_distance_m: Some(1330),
@@ -544,12 +550,20 @@ mod tests {
         assert_eq!(v["distance_km"], 1.33);
         assert_eq!(v["elapsed_s"], 1580);
         assert_eq!(v["energy_kcal"], 92);
+        assert_eq!(v["today_distance_m"], 2450);
+        assert_eq!(v["today_elapsed_s"], 2100);
         assert_eq!(v["target_speed_kmh"], 3.2);
 
         // Changing a metric changes the change-detection key.
         snap.data.speed_kmh = Some(3.3);
         let (key2, _) = build_state_message(&snap);
         assert_ne!(key1, key2);
+
+        // Read-only mode advertises control_ready = false.
+        snap.control_allowed = false;
+        let (_, payload) = build_state_message(&snap);
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["control_ready"], false);
     }
 
     #[test]

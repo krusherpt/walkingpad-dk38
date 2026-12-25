@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=WalkingPad DK-38
+GenericName=Walking Pad Controller
+Comment=Track and control the Lichico DK-38AB-2 walking pad
+Exec=walkingpad-dk38
+Icon=walkingpad-dk38
+Terminal=false
+Categories=Utility;Sports;
+Keywords=walkingpad;treadmill;walking;fitness;
+StartupNotify=true

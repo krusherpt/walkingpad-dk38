@@ -105,6 +105,9 @@ pub struct PadState {
     /// Set once the user (or a remote target-speed event) chose a target, so
     /// the live belt speed stops overwriting the target.
     pub target_user_set: bool,
+    /// Today's walking totals from persisted history plus the active session.
+    pub today_distance_m: u32,
+    pub today_elapsed_s: u64,
     pub events: VecDeque<String>,
     pub error: Option<String>,
     pub discord: DiscordState,
@@ -127,6 +130,8 @@ impl Default for PadState {
             control_probed: false,
             target_speed: DEFAULT_CONTROL_SPEED,
             target_user_set: false,
+            today_distance_m: 0,
+            today_elapsed_s: 0,
             events: VecDeque::new(),
             error: None,
             discord: DiscordState::default(),

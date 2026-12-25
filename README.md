@@ -9,6 +9,7 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 - Belt controls: Start/Resume, Pause, Stop, target speed
 - **Discord Rich Presence**: current speed, distance and session timer
 - External **plugin system** (example: HTTP bridge for a Samsung Galaxy Watch)
+- **Session history** (JSONL) and live "Today" distance/time totals
 - Single binary for Linux (egui GUI + `--headless` mode), custom window icon and a
   **system tray** (show/hide, start/pause/stop, quit)
 
@@ -25,6 +26,9 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
   tested unit; Start/Pause/Stop use those same speed frames - try them on an
   idle, unoccupied pad first. The FTMS Control Point path is kept for other
   FTMS pads without the vendor service. See **Control protocol notes** below.
+- Session history (JSONL), today totals and vendor-speed metric integration:
+  implemented with unit tests; vendor control mode metric integration still
+  needs a live belt-control session to confirm end-to-end.
 
 > [!IMPORTANT]
 > ## AI use disclaimer
@@ -93,8 +97,13 @@ flowchart LR
 - **Plugins** (`src/plugins.rs`): spawns the executables listed in
   `<plugin-dir>/*/plugin.json` and exchanges newline-delimited JSON over
   stdin/stdout. See [docs/PLUGINS.md](docs/PLUGINS.md).
+- **History** (`src/history.rs`): records completed walking sessions as JSON
+  Lines while connected and publishes today's totals in shared state (shown in
+  the GUI header and plugin snapshots).
 - **GUI** (`src/ui.rs`): egui/eframe dark dashboard with live tiles, controls,
-  device info, Discord status, plugin list and an event log.
+  device info, Discord status, plugin list and an event log. The first control
+  command asks for confirmation because engaging the vendor link stops/resets
+  the current belt session.
 
 ## Build and run
 
@@ -113,6 +122,9 @@ cargo build --release
 
 # Explicit device / own Discord application
 ./target/release/walkingpad-dk38 --addr 3B:B9:37:C5:B3:65 --client-id <APP_ID>
+
+# Install the binary, app icon and desktop launcher for the current user
+./contrib/install.sh
 ```
 
 ### CLI
@@ -137,9 +149,10 @@ target) which is useful for verifying control permission safely.
 
 **Control is opt-in for the long-running tracker.** The GUI starts with control
 allowed but on standby: it uses read-only FTMS telemetry until the first button
-press, then engages the vendor link. Headless mode is read-only by default
+press, then shows a confirmation dialog ("Engage belt control?") and connects
+the vendor link only after confirming. Headless mode is read-only by default
 (`--headless` = tracking + Discord activity only); pass `--control` to allow
-plugins/tray commands to drive the belt.
+plugins to drive the belt.
 
 ### Tray, window icon and logo
 
@@ -147,9 +160,15 @@ plugins/tray commands to drive the belt.
 - `assets/icon.png` — 128×128 app/tray icon derived from the logo.
 - The GUI window uses `assets/icon.png` as its window icon and registers a
   StatusNotifierItem tray icon on KDE/freedesktop desktops (`ksni`). Tray menu:
-  Show window, Hide window, Start / Resume, Pause, Stop, Quit. Closing the window
-  hides it to the tray; use **Quit** to actually exit. If no tray host is
-  available the app falls back to normal window-close behavior and logs a warning.
+  Show window, Hide window, Start / Resume, Pause, Stop, Quit. Belt-control
+  items only appear after control has been engaged in the window; before that
+  the menu shows "Open window to engage belt control" (or "Read-only" in
+  `--no-control`). Closing the window hides it to the tray; use **Quit** to
+  actually exit. If no tray host is available the app falls back to normal
+  window-close behavior and logs a warning.
+- `contrib/install.sh` installs the release binary to `~/.local/bin`, the icon
+  to `~/.local/share/icons/hicolor/128x128/apps/walkingpad-dk38.png` and the
+  launcher to `~/.local/share/applications/walkingpad-dk38.desktop`.
 
 ### Control protocol notes
 
@@ -168,18 +187,21 @@ over the vendor service `0xFFF0`:
   `raw = 20` (2.0 mph). The pad travels in 0.1 mph steps with 1 mph = 1.6 km/h.
 - **Stop / pause**: send speed `01 01 00` (and incline 0). A non-zero target
   starts the belt after its short start-up countdown; speed 0 stops it.
-- Telemetry frames include `E0 ...` (speed) and `E1 ...` (incline); live
-  distance, elapsed time and energy in this app still come from FTMS
-  Treadmill Data (`2ACD`).
+- Telemetry frames include `E0 ...` (speed) and `E1 ...` (incline). In normal
+  read-only mode live distance, elapsed time and energy come from FTMS
+  Treadmill Data (`2ACD`). After vendor control is engaged FTMS data stops; the
+  app then takes speed from `E0` frames and integrates distance, elapsed time
+  and an estimated energy value locally from that speed.
 
-**Important:** the vendor handshake puts the pad into app-control mode. On the
-tested unit FTMS telemetry stops and the belt stops / drops to its minimum
-speed until a speed target arrives. The GUI therefore engages the vendor link
-lazily on the first control action, and the default headless tracker is
-read-only (`--no-control` / no `--control`), so normal tracking and Discord
-activity never disturb a walking session. Once the vendor link is engaged,
-live speed keeps updating from the `0xE0` vendor frames; distance/elapsed remain
-at their last FTMS values for that connection.
+- **Important:** the vendor handshake puts the pad into app-control mode. On the
+  tested unit FTMS telemetry stops and the belt stops / drops to its minimum
+  speed until a speed target arrives. The GUI therefore asks for confirmation
+  before engaging the vendor link on the first control action (and only shows
+  tray control items once engaged), and the default headless tracker is
+  read-only (`--no-control` / no `--control`), so normal tracking and Discord
+  activity never disturb a walking session. Once the vendor link is engaged,
+  live speed keeps updating from the `0xE0` vendor frames and distance, elapsed
+  time and energy are integrated locally from that speed.
 
 The pad's FTMS Control Point (`2AD9`) answered `0x05` (control not permitted)
 to `REQUEST_CONTROL` and `SET_TARGET_SPEED` on the tested unit, including
@@ -228,16 +250,37 @@ systemctl --user enable --now walkingpad-dk38
 ## Project layout
 
 ```
-src/ftms.rs     FTMS decode/encode + tests
+src/ftms.rs     FTMS decode/encode + vendor metric integration + tests
 src/ble.rs      scan/connect/subscribe/control
 src/state.rs    shared PadState
+src/history.rs  JSONL session history + today totals + tests
 src/discord.rs  Discord IPC Rich Presence
 src/plugins.rs  plugin host + tests
 src/ui.rs       egui GUI
+src/tray.rs     StatusNotifierItem system tray
 src/main.rs     CLI, tasks, headless/one-shot modes
+contrib/        systemd unit, desktop entry, install script
 docs/PLUGINS.md plugin protocol
 examples/plugins/http-bridge/  watch/LAN bridge example
+.github/workflows/ci.yml      clippy + tests + release build
 ```
+
+### Session history
+
+Completed sessions are appended to
+`~/.local/share/walkingpad-dk38/sessions.jsonl` (one JSON object per line):
+
+```json
+{"started_at":"2026-12-25T12:02:28+01:00","ended_at":"2026-12-25T12:17:00+01:00","elapsed_s":872,"distance_m":775,"energy_kcal":50,"avg_speed_kmh":3.2,"max_speed_kmh":3.2}
+```
+
+A session ends when the pad resets its counters (including when the vendor
+handshake resets the pad) or the BLE link stays disconnected for about 5 s;
+the active session is also flushed on shutdown. Only deltas observed while
+connected are counted, so restarting the tracker mid-walk does not duplicate
+earlier distance. Today's totals (completed + active) are exposed in the GUI
+header and in plugin `state` messages as `today_distance_m` / `today_elapsed_s`.
+Energy in vendor-control mode is an estimate (`0.018 × km/h × seconds`).
 
 ## License
 

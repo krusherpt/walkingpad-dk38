@@ -23,6 +23,12 @@ const WARN: Color32 = Color32::from_rgb(240, 190, 90);
 const ERR: Color32 = Color32::from_rgb(240, 110, 110);
 const BLUE: Color32 = Color32::from_rgb(125, 170, 250);
 
+#[derive(Debug, Clone, Copy)]
+enum ControlRequest {
+    Start { target: f64 },
+    Single(ControlCommand),
+}
+
 pub struct App {
     state: SharedState,
     tx: UnboundedSender<BleCommand>,
@@ -33,6 +39,7 @@ pub struct App {
     slider_touched: bool,
     show_settings: bool,
     initialized: bool,
+    pending_confirm: Option<ControlRequest>,
     tray: Option<crate::tray::TrayHandle>,
     tray_quit: Arc<AtomicBool>,
     last_tray_key: String,
@@ -67,6 +74,7 @@ impl App {
             slider_touched: false,
             show_settings: false,
             initialized: false,
+            pending_confirm: None,
             tray,
             tray_quit,
             last_tray_key: String::new(),
@@ -75,6 +83,24 @@ impl App {
 
     fn send(&self, cmd: BleCommand) {
         let _ = self.tx.send(cmd);
+    }
+
+    fn dispatch_control(&self, req: ControlRequest) {
+        match req {
+            ControlRequest::Start { target } => {
+                self.send(BleCommand::Control(ControlCommand::SetTargetSpeed(target)));
+                self.send(BleCommand::Control(ControlCommand::StartOrResume));
+            }
+            ControlRequest::Single(cmd) => self.send(BleCommand::Control(cmd)),
+        }
+    }
+
+    fn request_control(&mut self, st: &PadState, req: ControlRequest) {
+        if st.control_allowed && !st.vendor_control {
+            self.pending_confirm = Some(req);
+        } else {
+            self.dispatch_control(req);
+        }
     }
 }
 
@@ -138,8 +164,17 @@ impl eframe::App for App {
             .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("WalkingPad DK-38").size(22.0).strong().color(FG));
+                    let today = if st.today_distance_m == 0 && st.today_elapsed_s == 0 {
+                        "Today —".to_string()
+                    } else {
+                        format!(
+                            "Today {:.2} km · {}",
+                            st.today_distance_m as f64 / 1000.0,
+                            fmt_elapsed(st.today_elapsed_s.min(u16::MAX as u64) as u16)
+                        )
+                    };
                     ui.label(
-                        RichText::new("Lichico DK-38AB-2 · ESLinker FTMS")
+                        RichText::new(format!("Lichico DK-38AB-2 · ESLinker · {today}"))
                             .size(12.0)
                             .color(MUTED),
                     );
@@ -334,10 +369,12 @@ impl eframe::App for App {
                             if start.clicked() {
                                 // Queue the target first, then start; the BLE task applies
                                 // the target once the belt is actually moving.
-                                self.send(BleCommand::Control(ControlCommand::SetTargetSpeed(
-                                    self.speed_slider,
-                                )));
-                                self.send(BleCommand::Control(ControlCommand::StartOrResume));
+                                self.request_control(
+                                    &st,
+                                    ControlRequest::Start {
+                                        target: self.speed_slider,
+                                    },
+                                );
                             }
 
                             let pause = ui.add_enabled(
@@ -346,7 +383,10 @@ impl eframe::App for App {
                                     .min_size(egui::vec2(84.0, 38.0)),
                             );
                             if pause.clicked() {
-                                self.send(BleCommand::Control(ControlCommand::Pause));
+                                self.request_control(
+                                    &st,
+                                    ControlRequest::Single(ControlCommand::Pause),
+                                );
                             }
 
                             let stop = ui.add_enabled(
@@ -356,7 +396,10 @@ impl eframe::App for App {
                                     .fill(Color32::from_rgb(120, 42, 42)),
                             );
                             if stop.clicked() {
-                                self.send(BleCommand::Control(ControlCommand::Stop));
+                                self.request_control(
+                                    &st,
+                                    ControlRequest::Single(ControlCommand::Stop),
+                                );
                             }
 
                             ui.separator();
@@ -380,9 +423,12 @@ impl eframe::App for App {
                                 egui::Button::new(RichText::new("Set speed").strong()),
                             );
                             if set.clicked() {
-                                self.send(BleCommand::Control(ControlCommand::SetTargetSpeed(
-                                    self.speed_slider,
-                                )));
+                                self.request_control(
+                                    &st,
+                                    ControlRequest::Single(ControlCommand::SetTargetSpeed(
+                                        self.speed_slider,
+                                    )),
+                                );
                             }
                         });
                         ui.add_space(4.0);
@@ -394,6 +440,15 @@ impl eframe::App for App {
                             .size(11.0)
                             .color(MUTED),
                         );
+                        if st.control_allowed {
+                            ui.label(
+                                RichText::new(
+                                    "Belt control engages the ESLinker vendor link on the first command (asks for confirmation). That handshake stops/resets the current belt session.",
+                                )
+                                .size(11.0)
+                                .color(WARN),
+                            );
+                        }
                     });
 
                     ui.add_space(10.0);
@@ -549,12 +604,67 @@ impl eframe::App for App {
                 });
             });
 
+        if let Some(req) = self.pending_confirm {
+            let mut open = true;
+            let action = match req {
+                ControlRequest::Start { target } => format!("Start belt at {target:.1} km/h"),
+                ControlRequest::Single(ControlCommand::Pause) => "Pause belt".to_string(),
+                ControlRequest::Single(ControlCommand::Stop) => "Stop belt".to_string(),
+                ControlRequest::Single(ControlCommand::SetTargetSpeed(kmh)) => {
+                    format!("Set speed to {kmh:.1} km/h")
+                }
+                ControlRequest::Single(other) => format!("{other:?}"),
+            };
+            egui::Window::new("Engage belt control?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
+                .show(root_ui.ctx(), |ui| {
+                    ui.label(
+                        RichText::new(
+                            "The ESLinker vendor handshake switches the pad out of FTMS telemetry and stops/resets the current belt session until a new speed target arrives.",
+                        )
+                        .color(WARN),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("Requested: {action}")).strong());
+                    ui.label(format!(
+                        "Belt now: {:.1} km/h · {:.2} km · {}",
+                        st.data.speed_kmh(),
+                        st.data.distance_km(),
+                        st.data
+                            .elapsed_s
+                            .map(fmt_elapsed)
+                            .unwrap_or_else(|| "—".to_string())
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("Engage control & send").strong())
+                            .clicked()
+                        {
+                            self.dispatch_control(req);
+                            self.pending_confirm = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.pending_confirm = None;
+                        }
+                    });
+                });
+            if !open {
+                self.pending_confirm = None;
+            }
+        }
+
         if let Some(tray) = &self.tray {
             let key = format!(
-                "{:?}|{:.1}|{:.2}",
+                "{:?}|{:.1}|{:.2}|{}|{}",
                 st.connection,
                 st.data.speed_kmh(),
-                st.data.distance_km()
+                st.data.distance_km(),
+                st.control_allowed,
+                st.vendor_control
             );
             if key != self.last_tray_key {
                 let _ = tray.update(|_| {});

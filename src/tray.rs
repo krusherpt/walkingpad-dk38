@@ -80,9 +80,19 @@ impl Tray for TrayApp {
     }
 
     fn tool_tip(&self) -> ToolTip {
+        let note = {
+            let st = self.state.lock().unwrap();
+            if st.vendor_control {
+                "Belt control ready"
+            } else if st.control_allowed {
+                "Open the app to engage belt control"
+            } else {
+                "Read-only tracking"
+            }
+        };
         ToolTip {
             title: self.title(),
-            description: "Walking pad tracker and belt controller".to_string(),
+            description: format!("Walking pad tracking · {note}"),
             icon_pixmap: vec![TRAY_ICON.clone()],
             ..Default::default()
         }
@@ -100,21 +110,44 @@ impl Tray for TrayApp {
                 ..Default::default()
             }
         }
-        vec![
+        let (control_allowed, vendor_control) = {
+            let st = self.state.lock().unwrap();
+            (st.control_allowed, st.vendor_control)
+        };
+        let mut items: Vec<MenuItem<Self>> = vec![
             item("Show window", |t| t.show_window()).into(),
             item("Hide window", |t| t.hide_window()).into(),
             MenuItem::Separator,
-            item("Start / Resume", |t| t.send(ControlCommand::StartOrResume)).into(),
-            item("Pause", |t| t.send(ControlCommand::Pause)).into(),
-            item("Stop", |t| t.send(ControlCommand::Stop)).into(),
-            MenuItem::Separator,
+        ];
+        if control_allowed && vendor_control {
+            items.push(item("Start / Resume", |t| t.send(ControlCommand::StartOrResume)).into());
+            items.push(item("Pause", |t| t.send(ControlCommand::Pause)).into());
+            items.push(item("Stop", |t| t.send(ControlCommand::Stop)).into());
+        } else {
+            let label = if control_allowed {
+                "Open window to engage belt control"
+            } else {
+                "Read-only (telemetry only)"
+            };
+            items.push(
+                StandardItem {
+                    label: label.to_string(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.push(MenuItem::Separator);
+        items.push(
             item("Quit", |t| {
                 t.quit.store(true, Ordering::SeqCst);
                 t.ctx.send_viewport_cmd(ViewportCommand::Close);
                 t.ctx.request_repaint();
             })
             .into(),
-        ]
+        );
+        items
     }
 }
 
@@ -137,5 +170,69 @@ pub fn start(
             tracing::warn!("system tray unavailable: {e}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PadState;
+    use std::sync::Mutex;
+
+    fn tray_app(state: SharedState) -> TrayApp {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        TrayApp {
+            state,
+            tx,
+            ctx: egui::Context::default(),
+            quit: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn standard_items(tray: &TrayApp) -> Vec<(String, bool)> {
+        tray.menu()
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(item) => Some((item.label, item.enabled)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn control_entries_follow_engagement() {
+        let state: SharedState = Arc::new(Mutex::new(PadState {
+            control_allowed: false,
+            ..Default::default()
+        }));
+        let tray = tray_app(state.clone());
+
+        let items = standard_items(&tray);
+        assert!(items
+            .iter()
+            .any(|(label, enabled)| label == "Read-only (telemetry only)" && !enabled));
+        assert!(!items.iter().any(|(label, _)| label == "Start / Resume"));
+
+        state.lock().unwrap().control_allowed = true;
+        let items = standard_items(&tray);
+        assert!(items.iter().any(|(label, enabled)| {
+            label == "Open window to engage belt control" && !enabled
+        }));
+        assert!(!items.iter().any(|(label, _)| label == "Pause"));
+
+        state.lock().unwrap().vendor_control = true;
+        let items = standard_items(&tray);
+        assert!(items
+            .iter()
+            .any(|(label, enabled)| label == "Start / Resume" && *enabled));
+        assert!(items
+            .iter()
+            .any(|(label, enabled)| label == "Pause" && *enabled));
+        assert!(items
+            .iter()
+            .any(|(label, enabled)| label == "Stop" && *enabled));
+        assert!(items
+            .iter()
+            .any(|(label, enabled)| label == "Quit" && *enabled));
     }
 }

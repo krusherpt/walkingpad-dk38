@@ -56,6 +56,8 @@ On change and every 5 s (heartbeat):
   "distance_km": 1.33,
   "elapsed_s": 1580,
   "energy_kcal": 92,
+  "today_distance_m": 2450,
+  "today_elapsed_s": 2100,
   "target_speed_kmh": 3.2,
   "speed_range_kmh": [0.5, 4.0],
   "timestamp_ms": 1766660000000
@@ -64,7 +66,15 @@ On change and every 5 s (heartbeat):
 
 - `connection` is one of `disconnected`, `scanning`, `connecting`, `connected`, `reconnecting`.
 - `distance_m`, `distance_km`, `elapsed_s`, `energy_kcal` and `speed_range_kmh` are `null` until the pad has provided them.
-- `control_ready` is `true` once the handshake/control probe has completed and control commands can be attempted.
+- `today_distance_m` / `today_elapsed_s` are today's persisted totals (completed
+  sessions in `~/.local/share/walkingpad-dk38/sessions.jsonl` plus the active
+  session's observed distance/time).
+- `control_ready` is `true` when connected and belt control is enabled for this
+  run (`--control` in headless mode, or the GUI). In the GUI the vendor link is
+  engaged lazily on the first control command; on the tested ESLinker pad that
+  handshake stops/resets the current belt session. With `--no-control` (and the
+  default headless service) `control_ready` is `false` and control commands are
+  ignored.
 
 On host shutdown:
 

@@ -172,6 +172,31 @@ impl TreadmillData {
     }
 }
 
+/// Integrate distance/elapsed/energy from vendor `0xE0` speed frames.
+///
+/// Once the ESLinker vendor link is engaged the pad stops FTMS Treadmill Data,
+/// so `distance`, `elapsed` and `energy` are accumulated locally from the
+/// vendor speed (`speed_kmh`) over `dt_s` seconds. Energy uses a rough walking
+/// estimate (~3.5 METs at 3 km/h).
+pub fn apply_vendor_metrics(
+    data: &mut TreadmillData,
+    elapsed_s: &mut f64,
+    distance_m: &mut f64,
+    energy_kcal: &mut f64,
+    speed_kmh: f64,
+    dt_s: f64,
+) {
+    let dt = dt_s.clamp(0.0, 2.0);
+    if speed_kmh > 0.01 && dt > 0.0 {
+        *elapsed_s += dt;
+        *distance_m += speed_kmh / 3600.0 * dt * 1000.0;
+        *energy_kcal += speed_kmh * 0.018 * dt;
+    }
+    data.total_distance_m = Some(distance_m.floor().max(0.0).min(u32::MAX as f64) as u32);
+    data.elapsed_s = Some(elapsed_s.floor().max(0.0).min(u16::MAX as f64) as u16);
+    data.total_energy_kcal = Some(energy_kcal.floor().max(0.0).min(u16::MAX as f64) as u16);
+}
+
 /// Decoded Fitness Machine Feature (`0x2ACC`): machine features + target setting features.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MachineFeatures {
@@ -515,6 +540,28 @@ mod tests {
         assert!(f.supports_expended_energy());
         assert!(f.supports_elapsed_time());
         assert!(f.supports_speed_target_setting());
+    }
+
+    #[test]
+    fn integrates_vendor_speed_metrics() {
+        let mut data = TreadmillData::default();
+        let (mut elapsed, mut distance, mut energy) = (0.0, 0.0, 0.0);
+        for _ in 0..30 {
+            apply_vendor_metrics(&mut data, &mut elapsed, &mut distance, &mut energy, 3.2, 1.0);
+        }
+        // 3.2 km/h for 30 s = 26.67 m and ~1.7 kcal.
+        assert_eq!(data.elapsed_s, Some(30));
+        assert_eq!(data.total_distance_m, Some(26));
+        assert_eq!(data.total_energy_kcal, Some(1));
+        assert!((data.distance_km() - 0.026).abs() < 1e-6);
+
+        // Zero speed does not accumulate; huge gaps are clamped to 2 s.
+        let before = (elapsed, distance, energy);
+        apply_vendor_metrics(&mut data, &mut elapsed, &mut distance, &mut energy, 0.0, 1.0);
+        assert_eq!((elapsed, distance, energy), before);
+        apply_vendor_metrics(&mut data, &mut elapsed, &mut distance, &mut energy, 3.2, 60.0);
+        assert!((elapsed - 32.0).abs() < 1e-9);
+        assert!((distance - (26.0 + 3.2 / 3600.0 * 2.0 * 1000.0)).abs() < 0.8);
     }
 
     #[test]
