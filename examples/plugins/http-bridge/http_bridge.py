@@ -6,9 +6,11 @@ latest snapshot at http://<host>:<port>/activity. Designed to be polled by a
 Samsung Galaxy Watch (Wear OS) app or any LAN client.
 
 Security defaults:
-  * binds to loopback (127.0.0.1) unless --host is given;
-  * binding a non-loopback address requires a token (--token, --token-file or
-    WALKINGPAD_BRIDGE_TOKEN) unless --insecure is explicitly passed;
+  * binds to all interfaces (0.0.0.0) so a watch/phone on the same Wi-Fi can
+    reach it; pass --host 127.0.0.1 for a localhost-only bridge;
+  * when binding non-loopback without an explicit token, a random token is
+    loaded from (or generated at) `~/.config/walkingpad-dk38/bridge-token`
+    (mode 600) unless --insecure is explicitly passed;
   * when a token is configured, every request must send
     `Authorization: Bearer <token>` (or `X-Auth-Token: <token>`).
 
@@ -28,6 +30,7 @@ import ipaddress
 import json
 import math
 import os
+import secrets
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -103,6 +106,37 @@ def validate_command(payload: Any) -> tuple[dict[str, Any] | None, str | None]:
             return None, "speed must be between 0.1 and 10 km/h (0.06–6.2 mph)"
         return {"cmd": "set_speed", "kmh": round(speed_kmh, 3)}, None
     return {"cmd": cmd}, None
+
+
+def default_token_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "walkingpad-dk38" / "bridge-token"
+
+
+def load_or_create_token(path: Path) -> str:
+    """Read the persistent LAN token, generating one with mode 600 if absent."""
+    try:
+        token = path.read_text().strip()
+        if token:
+            return token
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise SystemExit(f"[http-bridge] cannot read token file {path}: {exc}") from exc
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        token = secrets.token_hex(24)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(token + "\n")
+    except OSError as exc:
+        raise SystemExit(f"[http-bridge] cannot create token file {path}: {exc}") from exc
+    print(
+        f"[http-bridge] generated LAN token at {path} (mode 600)",
+        file=sys.stderr,
+        flush=True,
+    )
+    return token
 
 
 def resolve_token(args: argparse.Namespace) -> str | None:
@@ -260,8 +294,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--host",
-        default="127.0.0.1",
-        help="bind address (default 127.0.0.1; use 0.0.0.0 for LAN with a token)",
+        default="0.0.0.0",
+        help="bind address (default 0.0.0.0 for LAN; use 127.0.0.1 for localhost only)",
     )
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--token", default="", help="require this bearer token")
@@ -281,18 +315,23 @@ def main() -> int:
     args = parser.parse_args()
     _allow_control = args.allow_control
     _token = resolve_token(args)
-
-    if not is_loopback(args.host) and _token is None and not args.insecure:
-        parser.error(
-            "binding a non-loopback address requires --token/--token-file/"
-            "WALKINGPAD_BRIDGE_TOKEN (or --insecure)"
-        )
+    token_path: Path | None = None
+    if _token is None and not is_loopback(args.host) and not args.insecure:
+        token_path = default_token_path()
+        _token = load_or_create_token(token_path)
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     _server = httpd
     threading.Thread(target=stdin_loop, daemon=True).start()
-    auth = "token required" if _token is not None else "no auth (loopback only)"
+    if token_path is not None:
+        auth = f"token required ({token_path})"
+    elif _token is not None:
+        auth = "token required"
+    elif not is_loopback(args.host):
+        auth = "no auth (--insecure LAN bind!)"
+    else:
+        auth = "no auth (loopback only)"
     print(
         f"[http-bridge] listening on http://{args.host}:{args.port}/activity "
         f"(control {'enabled' if args.allow_control else 'disabled'}, {auth})",

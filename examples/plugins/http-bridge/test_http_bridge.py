@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import select
 import socket
 import subprocess
@@ -25,23 +26,22 @@ def free_port() -> int:
 
 
 class Bridge:
-    def __init__(self, *extra: str) -> None:
+    def __init__(
+        self, *extra: str, host: str | None = "127.0.0.1", env: dict | None = None
+    ) -> None:
         self.port = free_port()
+        args = [sys.executable, str(BRIDGE)]
+        if host is not None:
+            args += ["--host", host]
+        args += ["--port", str(self.port), *extra]
         self.proc = subprocess.Popen(
-            [
-                sys.executable,
-                str(BRIDGE),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.port),
-                *extra,
-            ],
+            args,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            env={**os.environ, **(env or {})},
         )
         self.base = f"http://127.0.0.1:{self.port}"
         self._wait_ready()
@@ -195,22 +195,33 @@ class HttpBridgeTests(unittest.TestCase):
         finally:
             bridge.close()
 
-    def test_non_loopback_bind_requires_token(self) -> None:
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(BRIDGE),
-                "--host",
-                "0.0.0.0",
-                "--port",
-                str(free_port()),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("token", proc.stderr.lower())
+    def test_default_lan_bind_auto_generates_token(self) -> None:
+        with tempfile.TemporaryDirectory() as config_home:
+            env = {"XDG_CONFIG_HOME": config_home}
+            bridge = Bridge(host=None, env=env)
+            try:
+                token_path = Path(config_home) / "walkingpad-dk38" / "bridge-token"
+                self.assertTrue(token_path.exists())
+                self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
+                token = token_path.read_text().strip()
+                self.assertGreaterEqual(len(token), 32)
+
+                code, _ = bridge.request("GET", "/activity")
+                self.assertEqual(code, 401)
+                code, body = bridge.request(
+                    "GET", "/", headers={"Authorization": f"Bearer {token}"}
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(body["auth_required"])
+            finally:
+                bridge.close()
+
+            # Restarting reuses the persistent token instead of replacing it.
+            bridge = Bridge(host=None, env=env)
+            try:
+                self.assertEqual(token_path.read_text().strip(), token)
+            finally:
+                bridge.close()
 
     def test_token_file(self) -> None:
         with tempfile.NamedTemporaryFile("w", suffix=".token", delete=False) as handle:
