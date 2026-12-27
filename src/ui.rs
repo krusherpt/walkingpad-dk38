@@ -1237,47 +1237,6 @@ impl eframe::App for App {
 
                     ui.add_space(10.0);
 
-                    // ---- plugins --------------------------------------------------------
-                    card(ui, CARD, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Plugins").strong().color(FG));
-                            ui.label(
-                                RichText::new(format!("{} loaded", st.plugins.len()))
-                                    .size(11.0)
-                                    .color(MUTED),
-                            );
-                        });
-                        ui.add_space(4.0);
-                        if st.plugins.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "No plugins loaded. Put <name>/plugin.json under ~/.config/walkingpad-dk38/plugins or pass --plugin-dir.",
-                                )
-                                .size(11.0)
-                                .color(MUTED),
-                            );
-                        }
-                        for plugin in &st.plugins {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(if plugin.running { "●" } else { "○" })
-                                        .color(if plugin.running { ACCENT } else { ERR }),
-                                );
-                                ui.label(RichText::new(&plugin.name).strong().color(FG));
-                                if let Some(desc) = &plugin.description {
-                                    ui.label(RichText::new(desc).size(11.0).color(MUTED));
-                                }
-                                if let Some(msg) = plugin.last_message.as_ref() {
-                                    ui.label(RichText::new(msg).size(11.0).color(BLUE));
-                                } else if let Some(err) = &plugin.last_error {
-                                    ui.label(RichText::new(err).size(11.0).color(ERR));
-                                }
-                            });
-                        }
-                    });
-
-                    ui.add_space(10.0);
-
                     // ---- event log ------------------------------------------------------
                     card(ui, CARD, |ui| {
                         ui.label(RichText::new("Events").strong().color(FG));

@@ -8,7 +8,7 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 - Live telemetry over Bluetooth **FTMS** (speed, distance, elapsed time, energy)
 - Belt controls: Start/Resume, Pause, Stop, target speed
 - **Discord Rich Presence**: current speed, distance and session timer
-- External **plugin system** (example: HTTP bridge for a Samsung Galaxy Watch)
+- External **plugin system archived for now** (`archive/plugins/`, disabled by default)
 - **Session history** (JSONL) and live "Today" distance/time totals
 - **Profiles + history GUI**: separate profiles (weight/height/age/sex, daily
   goals), per-profile stats, editable session activity/notes, searchable
@@ -17,7 +17,7 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
   app (`android/health-connect-sync/`) syncs completed sessions to Health
   Connect, which Samsung Health syncs bidirectionally
 - **Imperial display** (mph, miles, min/mi) in the GUI, tray, Discord, CLI and
-  event log, matching the pad's native units; JSON/plugin state includes both
+  event log, matching the pad's native units; JSON/state snapshots include both
   SI and imperial fields
 - Single binary for Linux (egui GUI + `--headless` mode), custom window icon and a
   **system tray** (show/hide, start/pause/stop, quit)
@@ -28,7 +28,10 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 
 - Live telemetry (speed, distance, elapsed time, energy) and Discord Rich
   Presence: verified on the tested Lichico DK-38AB-2 (firmware 2.4.9).
-- egui GUI, plugin host and HTTP bridge example: verified on the same unit.
+- egui GUI: verified on the same unit (Dashboard, History and Profiles views).
+- Plugin host and HTTP bridge example: archived and disabled for now; no plugin
+  is loaded at startup. The HTTP bridge previously caused a port conflict when
+  the GUI and headless tracker ran together.
 - Belt controls (Start/Pause/Stop/Set speed): implemented over the ESLinker
   vendor service (FFF1/FFF2, the same protocol the Besyfit app uses).
   Handshake/unlock, Start, Pause, Resume and Stop were verified live on an
@@ -41,14 +44,15 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 - Session history (JSONL), today totals and vendor-speed metric integration:
   verified live, including vendor-control mode distance/elapsed integration
   from `0xE0` speed frames during a Start/Pause/Resume/Stop test.
-- Profiles, History/Profiles GUI views, session notes/activity editing and
-  `/sessions` bridge endpoint: verified live in the GUI (dashboard, profiles and
-  history views captured) and with Rust/Python tests.
+- Profiles, History/Profiles GUI views and session notes/activity editing:
+  verified live in the GUI (dashboard, profiles and history views captured).
 - Android Health Connect companion (`android/health-connect-sync/`): Kotlin
   source and setup docs; debug APK builds successfully in GitHub Actions CI
   (`android` job, artifact `walkingpad-health-sync-debug`). Not built locally
   because this workstation has no Android SDK. Samsung Health's Health Connect
-  sync path is documented in that folder's README.
+  sync path is documented in that folder's README. Its `/sessions` source (the
+  HTTP bridge) is archived with the plugin system, so the sync path is paused
+  until the bridge is re-enabled.
 
 > [!IMPORTANT]
 > ## AI use disclaimer
@@ -95,8 +99,7 @@ flowchart LR
   B --> S[(PadState)]
   S --> G[egui controller GUI]
   S --> D[Discord IPC SET_ACTIVITY]
-  S --> X[Plugin host<br/>JSON lines]
-  X -- commands --> B
+  S --> H[Session history/profiles]
 ```
 
 - **BLE** (`src/ble.rs`): scans for the configured name/MAC, connects, subscribes
@@ -114,12 +117,13 @@ flowchart LR
   `details = "2.0 mph"`, `state = "0.83 mi · 92 kcal"` and a session start
   timestamp for the elapsed timer. Clears the activity when the pad
   disconnects or stops sending telemetry for 15 s.
-- **Plugins** (`src/plugins.rs`): spawns the executables listed in
-  `<plugin-dir>/*/plugin.json` and exchanges newline-delimited JSON over
-  stdin/stdout. See [docs/PLUGINS.md](docs/PLUGINS.md).
+- **Plugins** (`src/plugins.rs`): archived for now. The host code remains but
+  plugins are not loaded unless `--plugin-dir` is passed explicitly; the
+  installed plugin directory was moved to
+  `~/.config/walkingpad-dk38/plugins-archive-2026-12-27/`.
 - **History** (`src/history.rs`): records completed walking sessions as JSON
   Lines while connected and publishes today's totals in shared state (shown in
-  the GUI header and plugin snapshots).
+  the GUI header and state snapshots).
 - **Profiles** (`src/profiles.rs`): persistent profiles
   (`~/.config/walkingpad-dk38/profiles.json`) with weight/height/birth
   year/sex, daily time and distance goals, and notes. The active profile id is
@@ -127,12 +131,14 @@ flowchart LR
   shows BMI/age.
 - **GUI** (`src/ui.rs`): egui/eframe dark dashboard with **Dashboard**,
   **History** and **Profiles** tabs, live tiles, controls, device info, Discord
-  status, plugin list and an event log. History shows the in-progress session,
+  status and an event log. History shows the in-progress session,
   completed sessions (date/time, duration, distance, avg/max speed, kcal,
   profile, activity, notes) with search/filter and an Edit dialog for activity
   and notes. Profiles shows today's goal progress, all-time totals and the
   profile editor. The first control command asks for confirmation because
-  engaging the vendor link stops/resets the current belt session.
+  engaging the vendor link stops/resets the current belt session. Starting the
+  GUI stops an active `walkingpad-dk38.service` (headless owns the pad BLE
+  link) and starts it again when the GUI exits.
 
 ## Build and run
 
@@ -166,10 +172,10 @@ cargo build --release
 | `--client-id <id>` | `DISCORD_CLIENT_ID` | Discord application ID for Rich Presence |
 | `--no-discord` | off | Disable Discord activity |
 | `--ipc-path <path>` | `DISCORD_IPC_PATH` / auto | Explicit Discord IPC socket |
-| `--plugin-dir <path>` | `~/.config/walkingpad-dk38/plugins` | Directory of plugin manifests |
+| `--plugin-dir <path>` | none (archived) | Explicit plugin directory; required to re-enable plugins |
 | `--no-plugins` | off | Disable plugins |
 | `--no-auto-connect` | off | Wait for the GUI Connect button |
-| `--control` | off in `--headless` | Allow belt control in headless mode (engages on first command/plugin command) |
+| `--control` | off in `--headless` | Allow belt control in headless mode (engages on first command) |
 | `--no-control` | off | Force read-only mode (telemetry + Discord only) |
 | `--view <view>` | `dashboard` | Initial GUI tab: `dashboard`, `history`, or `profiles` |
 | `--command <cmd>` | `WALKINGPAD_COMMAND` | One-shot control (`start`, `pause`, `stop`, `speed=2.0` (mph), `speed=live`), then exit |
@@ -184,7 +190,7 @@ allowed but on standby: it uses read-only FTMS telemetry until the first button
 press, then shows a confirmation dialog ("Engage belt control?") and connects
 the vendor link only after confirming. Headless mode is read-only by default
 (`--headless` = tracking + Discord activity only); pass `--control` to allow
-plugins to drive the belt.
+external control clients to drive the belt.
 
 ### Tray, window icon and logo
 
@@ -261,29 +267,23 @@ While live the activity shows:
 - state: `0.83 mi · 92 kcal`
 - elapsed timer from the pad's `elapsed_s`
 
-### Plugins and Galaxy Watch
+### Plugins (archived)
 
-See [docs/PLUGINS.md](docs/PLUGINS.md). The bundled example
-`examples/plugins/http-bridge/` exposes the latest state at
-`http://<desktop-lan-ip>:8787/activity` by default: it binds `0.0.0.0`,
-read-only, and on first LAN start generates a persistent bearer token at
-`~/.config/walkingpad-dk38/bridge-token` (mode 600). A Wear OS / Galaxy Watch
-app on the same Wi-Fi polls `/activity` with
-`Authorization: Bearer <token>`; read the token from that file to configure the
-watch. Use `--host 127.0.0.1` for a localhost-only bridge with no auth, or pass
-`--token` / `--token-file` / `WALKINGPAD_BRIDGE_TOKEN` to choose a token.
-Add `--allow-control` only if the watch should be able to start/pause/stop, and
-the host must also be in a control-enabled mode (`control_ready`). See
-[docs/PLUGINS.md](docs/PLUGINS.md) for setup and request examples. State
-messages keep the canonical SI fields (`speed_kmh`, `distance_m`, ...) and
-include imperial fields (`speed_mph`, `distance_mi`, `today_distance_mi`,
-`target_speed_mph`, `speed_range_mph`).
+Plugins are removed from normal operation for now and archived:
 
-The bridge also serves completed sessions at `GET /sessions` (optional
-`?since=<rfc3339>`) with the in-progress session under `active`; the Android
-Health Connect companion uses that endpoint.
+- installed config: `~/.config/walkingpad-dk38/plugins-archive-2026-12-27/`
+  (contains the former `http-bridge` plugin);
+- repository: `archive/plugins/` (protocol doc and HTTP bridge example);
+- runtime: no plugin is loaded unless `--plugin-dir <path>` is passed
+  explicitly; the GUI no longer shows a Plugins card.
 
-### Samsung Health integration
+The archived `http-bridge` previously served `/activity` and `/sessions` on
+port 8787, including for the Android Health Connect companion. With plugins
+archived, that bridge and the Health Connect sync are paused. To re-enable it
+temporarily, pass `--plugin-dir archive/plugins` (or the archived installed
+directory) and see [archive/plugins/PLUGINS.md](archive/plugins/PLUGINS.md).
+
+### Samsung Health integration (paused while bridge plugin is archived)
 
 Samsung Health synchronises with Android **Health Connect** in both directions
 since version 6.22.5: apps can write Health Connect records and Samsung Health
@@ -324,15 +324,16 @@ GitHub Actions CI (`walkingpad-health-sync-debug` artifact); the desktop
 `contrib/walkingpad-dk38.service`:
 
 ```sh
-mkdir -p ~/.config/systemd/user ~/.config/walkingpad-dk38/plugins
+mkdir -p ~/.config/systemd/user
 cp contrib/walkingpad-dk38.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now walkingpad-dk38
 ```
 
-Only one BLE connection is possible at a time. Before opening the GUI, stop the
-headless service (`systemctl --user stop walkingpad-dk38`); resume it after
-closing the GUI (`systemctl --user start walkingpad-dk38`).
+Only one BLE connection is possible at a time. Starting the GUI automatically
+stops an active `walkingpad-dk38.service`, takes over the pad connection, and
+starts the headless service again when the GUI exits, so there is no manual
+stop/start step.
 
 ## Project layout
 
@@ -344,13 +345,12 @@ src/history.rs  JSONL session history + today totals + tests
 src/profiles.rs persistent profiles (body metrics, goals) + tests
 src/units.rs    imperial display conversions (mph, miles) + tests
 src/discord.rs  Discord IPC Rich Presence
-src/plugins.rs  plugin host + tests
+src/plugins.rs  archived plugin host + tests
 src/ui.rs       egui GUI
 src/tray.rs     StatusNotifierItem system tray
 src/main.rs     CLI, tasks, headless/one-shot modes
 contrib/        systemd unit, desktop entry, install script
-docs/PLUGINS.md plugin protocol
-examples/plugins/http-bridge/  watch/LAN bridge example
+archive/plugins/ archived plugin protocol + http-bridge example (disabled)
 android/health-connect-sync/   Health Connect → Samsung Health companion
 .github/workflows/ci.yml      clippy + tests + release build
 ```
@@ -372,8 +372,8 @@ duplicating distance. A session is appended once to `sessions.jsonl` when the
 pad resets its counters (including when the vendor handshake resets the pad) or
 the BLE link stays disconnected for about 5 s. A persisted session finalized on
 a later day keeps its last observation time for day attribution. Today's totals
-(completed + active) are exposed in the GUI header and in plugin `state`
-messages as `today_distance_m` / `today_elapsed_s`. Energy in vendor-control
+(completed + active) are exposed in the GUI header and in state snapshots as
+`today_distance_m` / `today_elapsed_s`. Energy in vendor-control
 mode is an estimate (`0.018 × km/h × seconds`).
 The GUI, tray, Discord activity, headless log and control messages display
 imperial units (mph, miles, min/mi); the JSONL file keeps canonical SI fields.

@@ -10,6 +10,7 @@ mod ui;
 mod units;
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,7 +65,7 @@ struct Cli {
     #[arg(long, env = "WALKINGPAD_COMMAND")]
     command: Option<String>,
 
-    /// Directory containing plugin manifests (default: ~/.config/walkingpad-dk38/plugins)
+    /// Explicit plugin directory (plugins are archived/disabled by default)
     #[arg(long, env = "WALKINGPAD_PLUGIN_DIR")]
     plugin_dir: Option<PathBuf>,
 
@@ -132,6 +133,18 @@ fn main() -> Result<()> {
         let store = profiles::ProfileStore::load_or_default();
         state.lock().unwrap().active_profile_id = store.active_id.clone();
     }
+    let took_over_headless = if !cli.headless && cli.command.is_none() {
+        take_over_headless_service()
+    } else {
+        false
+    };
+    if took_over_headless {
+        crate::state::push_event(
+            &state,
+            "Stopped headless tracker service to take over BLE; it resumes when the GUI closes",
+        );
+    }
+    let _resume_headless = ResumeHeadlessGuard(took_over_headless);
     let (tx, rx) = unbounded_channel::<BleCommand>();
     rt.spawn(ble::run(
         state.clone(),
@@ -269,19 +282,21 @@ fn main() -> Result<()> {
     let ui_tx = tx.clone();
     let ui_selector = selector.clone();
     let ui_view = cli.view.clone();
-    let result = eframe::run_native(
-        "WalkingPad DK-38",
-        native_options,
-        Box::new(move |cc| {
-            Ok(Box::new(ui::App::new(
-                cc,
-                ui_state.clone(),
-                ui_tx.clone(),
-                ui_selector.clone(),
-                &ui_view,
-            )))
-        }),
-    );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native(
+            "WalkingPad DK-38",
+            native_options,
+            Box::new(move |cc| {
+                Ok(Box::new(ui::App::new(
+                    cc,
+                    ui_state.clone(),
+                    ui_tx.clone(),
+                    ui_selector.clone(),
+                    &ui_view,
+                )))
+            }),
+        )
+    }));
 
     if let Some(host) = plugin_host.as_mut() {
         host.stop();
@@ -291,8 +306,22 @@ fn main() -> Result<()> {
     }
     shutdown_ble(&rt, &tx, &state);
     rt.shutdown_background();
-    result.map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
-    Ok(())
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(anyhow::anyhow!("GUI error: {e}")),
+        Err(_) => Err(anyhow::anyhow!("GUI panicked; headless tracker restored")),
+    }
+}
+
+/// Restarts the headless service when this process exits, even on panic.
+struct ResumeHeadlessGuard(bool);
+
+impl Drop for ResumeHeadlessGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            resume_headless_service();
+        }
+    }
 }
 
 /// Resolves on Ctrl+C or SIGTERM (systemd stop).
@@ -335,13 +364,43 @@ fn plugin_directory(cli: &Cli) -> Option<PathBuf> {
     if cli.no_plugins {
         return None;
     }
-    if let Some(dir) = &cli.plugin_dir {
-        return Some(dir.clone());
+    // Plugins are archived for now; only an explicit --plugin-dir enables them.
+    cli.plugin_dir.clone()
+}
+
+fn run_systemctl(args: &[&str]) -> bool {
+    Command::new("systemctl")
+        .args(["--user"])
+        .args(args)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// The headless user service owns the pad's single BLE link. When the GUI
+/// starts while it is active, stop it so the GUI can connect, and remember to
+/// start it again after the GUI exits.
+fn take_over_headless_service() -> bool {
+    if !run_systemctl(&["is-active", "--quiet", "walkingpad-dk38.service"]) {
+        return false;
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(base.join("walkingpad-dk38").join("plugins"))
+    if run_systemctl(&["stop", "walkingpad-dk38.service"]) {
+        tracing::info!(
+            "Stopped headless walkingpad-dk38.service to take over BLE; it resumes when the GUI closes"
+        );
+        true
+    } else {
+        tracing::warn!("Could not stop headless walkingpad-dk38.service; GUI may not connect");
+        false
+    }
+}
+
+fn resume_headless_service() {
+    if run_systemctl(&["start", "walkingpad-dk38.service"]) {
+        tracing::info!("Started headless walkingpad-dk38.service again after GUI exit");
+    } else {
+        tracing::warn!("Could not restart headless walkingpad-dk38.service after GUI exit");
+    }
 }
 
 fn parse_command(text: &str) -> Result<ControlCommand> {

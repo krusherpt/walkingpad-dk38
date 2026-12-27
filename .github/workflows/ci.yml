@@ -24,8 +24,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo test
-      - name: HTTP bridge plugin tests
-        run: python3 -m unittest discover -s examples/plugins/http-bridge -p 'test_*.py'
+      - name: Archived HTTP bridge tests
+        run: python3 -m unittest discover -s archive/plugins/http-bridge -p 'test_*.py'
       - name: Release build
         run: cargo build --release
 

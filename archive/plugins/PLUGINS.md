@@ -1,11 +1,15 @@
-# Plugins
+# Plugins (archived)
+
+> Archived 2026-12-27: plugins are disabled by default; see
+> `archive/plugins/README.md`. Paths below refer to the archived
+> `archive/plugins/http-bridge/` example and the old default plugin directory.
 
 `walkingpad-dk38` can run external programs that receive the live pad state and
 can send control commands back. A plugin is any executable with a `plugin.json`
 manifest; it does not need to be written in Rust.
 
 ```
-plugins directory (default ~/.config/walkingpad-dk38/plugins, or --plugin-dir)
+plugins directory (default ~/.config/walkingpad-dk38/plugins (archived; explicit --plugin-dir required), or --plugin-dir)
   http-bridge/
     plugin.json
     http_bridge.py
@@ -108,24 +112,24 @@ plugin process.
 
 ## Example: HTTP bridge for Samsung Galaxy Watch
 
-`examples/plugins/http-bridge/` is a standard-library Python plugin that serves
+`archive/plugins/http-bridge/` is a standard-library Python plugin that serves
 the latest state snapshot over HTTP so a watch (or phone) on the same network
 can poll it:
 
 ```sh
 # Default LAN bridge: binds 0.0.0.0, read-only, auto-creates a bearer token
 # at ~/.config/walkingpad-dk38/bridge-token (mode 600) on first start.
-./target/release/walkingpad-dk38 --plugin-dir examples/plugins
+./target/release/walkingpad-dk38 --plugin-dir archive/plugins
 cat ~/.config/walkingpad-dk38/bridge-token
 curl -H "Authorization: Bearer $(cat ~/.config/walkingpad-dk38/bridge-token)" \
   http://<desktop-ip>:8787/activity
 
 # Localhost-only bridge, no auth needed:
-python3 examples/plugins/http-bridge/http_bridge.py --host 127.0.0.1 --port 8787
+python3 archive/plugins/http-bridge/http_bridge.py --host 127.0.0.1 --port 8787
 curl http://127.0.0.1:8787/activity
 
 # Explicit token (or WALKINGPAD_BRIDGE_TOKEN / --token-file):
-python3 examples/plugins/http-bridge/http_bridge.py \
+python3 archive/plugins/http-bridge/http_bridge.py \
   --host 0.0.0.0 --port 8787 \
   --token-file ~/.config/walkingpad-dk38/bridge-token
 ```
@@ -176,7 +180,7 @@ Health Connect, so the companion app in `android/health-connect-sync/` writes
 Run the bridge integration tests with:
 
 ```sh
-python3 -m unittest discover -s examples/plugins/http-bridge -p 'test_*.py'
+python3 -m unittest discover -s archive/plugins/http-bridge -p 'test_*.py'
 ```
 
 ## Notes
