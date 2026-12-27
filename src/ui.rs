@@ -1151,7 +1151,7 @@ impl eframe::App for App {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!(
-                                "Speed bounds {:.1}–{:.1} mph from the pad's Supported Speed Range. Speed targets are sent only once the belt is moving (FTMS cold-start safety).",
+                                "Speed bounds {:.1}–{:.1} mph (vendor pads: 0.5–4.0 mph). Speed targets are sent only once the belt is moving (FTMS cold-start safety).",
                                 min_speed, max_speed
                             ))
                             .size(11.0)

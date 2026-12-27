@@ -92,7 +92,7 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
 | BLE name | `ESLinker-C5B365` |
 | Manufacturer / model | `YIJIAN` / `42AN` |
 | Firmware / software | `2.4.9` / `V1.0.0` |
-| Speed range | 0.5–4.0 km/h (reported increment 0, used 0.1) |
+| Speed range | Vendor control: 0.5–4.0 mph (0.1 mph steps); FTMS 2AD4 reports 0.5–4.0 km/h |
 | FTMS service | `00001826-0000-1000-8000-00805f9b34fb` |
 | Treadmill Data | `00002acd-…` (notify) |
 | Training Status | `00002ad3-…` (read/notify) — `0x0d` = manual mode |
@@ -245,7 +245,9 @@ over the vendor service `0xFFF0`:
   `08 04 01 00 00 01` on `FFF1`.
 - **Unlock**: write `08 04 01 00 00 01`, then query speed limits with
   `09 01 01`. The tested pad replies `09 02 05 28` (raw 0.5–4.0, 0.1 mph
-  units).
+  units). The vendor range overrides the FTMS speed range for control/GUI
+  bounds, so the speed slider and target commands expose **0.5–4.0 mph**;
+  the default target is **2.0 mph**.
 - **Drive**: every 500 ms while engaged, write speed `01 01 <raw>` and
   incline `04 01 00`. `raw = round(kmh × 0.62137 × 10)` - e.g. 3.2 km/h sends
   `raw = 20` (2.0 mph). The pad travels in 0.1 mph steps with 1 mph = 1.6 km/h.

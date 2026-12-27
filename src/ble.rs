@@ -402,6 +402,18 @@ async fn connected_loop(
     // rejects commands with 0x05. When present, drive control over FFF2 while
     // keeping FTMS for rich telemetry.
     let vendor_mode = vendor_notify.is_some() && vendor_write.is_some();
+    if vendor_mode {
+        // The FTMS speed range on this pad reports 0.5–4.0 km/h in its GATT
+        // attribute, but the vendor speed byte is in 0.1 mph steps and the pad
+        // itself supports 0.5–4.0 mph (matching its 7-segment display). Use
+        // the vendor range for control/GUI bounds.
+        let mut st = state.lock().unwrap();
+        st.speed_range = Some(SpeedRange {
+            min_kmh: crate::units::mph_to_kmh(0.5),
+            max_kmh: crate::units::mph_to_kmh(4.0),
+            increment_kmh: crate::units::mph_to_kmh(0.1),
+        });
+    }
 
     // Huawei/ESLinker FTMS pads advertise manufacturer data 01 05 00 ff ff and
     // expose d18d2c10-c44c-11e8-a355-529269fb1459. The official app unlocks the
@@ -832,6 +844,20 @@ async fn connected_loop(
                                     st.data.speed_kmh = Some(kmh);
                                 }
                                 st.last_notification = Some(now);
+                            }
+                            0x09 if b.len() >= 4 => {
+                                // Vendor speed range reply: 09 02 min max, in 0.1 mph.
+                                let min_mph = b[2] as f64 / 10.0;
+                                let max_mph = b[3] as f64 / 10.0;
+                                if min_mph > 0.0 && max_mph > min_mph {
+                                    let mut st = state.lock().unwrap();
+                                    st.speed_range = Some(SpeedRange {
+                                        min_kmh: crate::units::mph_to_kmh(min_mph),
+                                        max_kmh: crate::units::mph_to_kmh(max_mph),
+                                        increment_kmh: crate::units::mph_to_kmh(0.1),
+                                    });
+                                }
+                                tracing::debug!("vendor speed range {min_mph:.1}–{max_mph:.1} mph");
                             }
                             0xE1 if b.len() >= 3 => tracing::debug!("vendor incline frame raw={}", b[2]),
                             0x05 => tracing::debug!("vendor status frame: {:02x?}", b),
