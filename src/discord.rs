@@ -10,10 +10,14 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Discord only displays one non-listening RPC activity (the most recently set).
-/// Feishin refreshes its music activity every 15 s, so re-send our live activity
-/// every 6 s (within Discord's 5-per-20 s limit) to stay visible while walking.
+/// Discord's desktop client publishes at most one non-listening local RPC
+/// activity plus one Listening activity. Feishin already occupies the
+/// non-listening slot while music plays (and native game detection can also be
+/// present), so WalkingPad uses the Listening slot (type 2) to be visible
+/// alongside them instead of being dropped. Keep re-sending every 6 s (within
+/// Discord's 5-per-20 s limit) because Feishin refreshes its activity too.
 const ACTIVITY_KEEPALIVE: Duration = Duration::from_secs(6);
+const ACTIVITY_TYPE_LISTENING: u32 = 2;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -21,7 +25,7 @@ use serde_json::{json, Value};
 use crate::state::{DiscordState, PadState, SharedState};
 use crate::units;
 
-const DISPLAY_NAME: &str = "Walking Pad";
+const DISPLAY_NAME: &str = "WalkingPad DK-38";
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -208,7 +212,7 @@ fn build_activity(snap: &PadState, session_start: Option<u64>) -> Option<Desired
     };
 
     let mut activity = json!({
-        "type": 0,
+        "type": ACTIVITY_TYPE_LISTENING,
         "name": DISPLAY_NAME,
         "details": details,
         "state": state_line,
@@ -408,4 +412,31 @@ fn resolve_path(explicit_path: Option<&str>) -> Result<PathBuf> {
         .into_iter()
         .find(|p| p.exists())
         .ok_or_else(|| anyhow!("no Discord IPC socket found (is Discord/Vesktop running?)"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ConnectionState;
+    use std::time::Instant;
+
+    #[test]
+    fn walking_activity_uses_listening_type_to_coexist_with_playing_rpc() {
+        let mut st = PadState {
+            connection: ConnectionState::Connected,
+            last_notification: Some(Instant::now()),
+            ..Default::default()
+        };
+        st.discord.client_id = "1586705324474376408".to_string();
+        st.data.speed_kmh = Some(3.218);
+        st.data.total_distance_m = Some(1931);
+        st.data.elapsed_s = Some(1800);
+        st.data.total_energy_kcal = Some(114);
+
+        let activity = build_activity(&st, Some(1_000)).expect("live activity");
+        assert_eq!(activity.json["type"], ACTIVITY_TYPE_LISTENING);
+        assert_eq!(activity.json["details"], "2.0 mph");
+        assert_eq!(activity.json["state"], "1.20 mi · 114 kcal");
+        assert_eq!(activity.json["timestamps"]["start"], 1_000_000);
+    }
 }

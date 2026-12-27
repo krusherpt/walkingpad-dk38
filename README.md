@@ -258,11 +258,20 @@ required - just a Discord application ID for the activity name.
 
 The fallback ID (`1427646997648773230`) is actually the **Feishin/Soundboard**
 Discord application (from the existing NaviComCord bot token), so it displays
-as "Feishin". Discord's local RPC currently shows only one non-listening
-activity at a time (the most recently set one), and Feishin refreshes its music
-activity every 15 s, which previously hid this app. The publisher now re-sends
-its live activity every 6 s (within Discord's 5-updates-per-20-s limit), so the
-walking activity stays visible while walking.
+as "Feishin".
+
+**Coexisting with Feishin and detected games:** Discord's desktop client
+publishes at most one local RPC activity without the Listening type (the first
+connected non-listening client wins, so Feishin's `Playing` activity occupies
+that slot), plus at most one **Listening** activity (type `2`). Native game
+detection is a separate activity. WalkingPad therefore publishes its presence
+as a Listening activity: the card shows **Listening to WalkingPad DK-38** with
+speed and distance/kcal while Feishin and a detected game still show as
+`Playing`. Verified live through the Discord Gateway presence list containing
+WalkingPad (type 2), a detected game (type 0), and Feishin (type 0)
+simultaneously. The publisher re-sends every 6 s (within Discord's
+5-updates-per-20-s limit) to stay current and refresh after Feishin's 15 s
+updates.
 
 To get a proper **WalkingPad** application name and icon, create a free Discord
 application in the [Discord Developer Portal](https://discord.com/developers/applications?new_application=true)
@@ -278,7 +287,8 @@ That file is read by both the GUI and headless service. You can also pass
 using a dedicated app, details show `2.0 mph`; with the fallback Feishin app ID
 the details line is prefixed `WalkingPad ·` so it is distinguishable.
 
-While live the activity shows:
+While live the activity shows (as a Listening activity so it coexists with
+Feishin/games):
 
 - with a dedicated app: details `2.0 mph`, state `0.83 mi · 92 kcal`
 - with the fallback Feishin app: details `WalkingPad · 2.0 mph`, state `0.83 mi · 92 kcal`
