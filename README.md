@@ -46,9 +46,15 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
   verified live. Once the vendor link is active the pad stops FTMS telemetry,
   so distance/time/energy are integrated on the BLE tick (0.2 s) from the
   running target/real speed instead of waiting for `0xE0` frames; Start, wait,
-  and Stop kept accumulating correctly (11 s / 10 m in a live test) and
-  `active.json` retained the session. Stale FTMS treadmill notifications are
-  ignored in vendor mode so they cannot reset the counters.
+  and Stop kept accumulating correctly and `active.json` retained the session.
+  Stale FTMS treadmill notifications are ignored in vendor mode so they cannot
+  reset the counters.
+- Session continuity across controls: on first vendor handshake the app seeds
+  its vendor counters from the pre-control FTMS session instead of resetting,
+  and repeated Start/Stop cycles continue the same active session/today total
+  (verified live: elapsed/distance continued 11→14 s / 9→12 m across Stop/Start
+  without splitting history). Stop/Pause repeat the zero-speed vendor frame
+  three times for reliable belt shutdown.
 - GUI as daemon client: verified live — GUI connected to
   `$XDG_RUNTIME_DIR/walkingpad-dk38.sock`, displayed daemon telemetry, and the
   daemon stayed active while the GUI was open; IPC Start/Stop test left

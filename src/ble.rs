@@ -470,6 +470,7 @@ async fn connected_loop(
     let mut vendor_actual_kmh: Option<f64> = None;
     let mut vendor_started_at: Option<Instant> = None;
     let mut vendor_metric_last_tick = Instant::now();
+    let mut vendor_last_running = false;
     let mut vendor_elapsed_s = 0.0f64;
     let mut vendor_distance_m = 0.0f64;
     let mut vendor_energy_kcal = 0.0f64;
@@ -567,6 +568,12 @@ async fn connected_loop(
                             let running = vendor_send_enabled
                                 && !vendor_user_halted
                                 && state.lock().unwrap().target_speed > 0.01;
+                            if running != vendor_last_running {
+                                vendor_last_running = running;
+                                tracing::info!(
+                                    "vendor running={running} (send={vendor_send_enabled}, halted={vendor_user_halted})"
+                                );
+                            }
                             let dt = now
                                 .duration_since(vendor_metric_last_tick)
                                 .as_secs_f64()
@@ -778,24 +785,33 @@ async fn connected_loop(
                         if allow_control && !vendor_unlocked {
                             vendor_unlocked = true;
                             vendor_next_handshake = None;
-                            {
+                            let (prior_elapsed, prior_distance, prior_energy) = {
                                 let mut st = state.lock().unwrap();
                                 st.vendor_control = true;
                                 st.control_probed = true;
-                                // Handshake resets the pad session; restart local counters.
+                                // The handshake resets the pad's own counters, but keep
+                                // the app's session going: seed vendor integration from
+                                // the counters observed before control was engaged so
+                                // history/Discord see one continuous session.
+                                let prior_elapsed = st.data.elapsed_s.unwrap_or(0) as f64;
+                                let prior_distance =
+                                    st.data.total_distance_m.unwrap_or(0) as f64;
+                                let prior_energy =
+                                    st.data.total_energy_kcal.unwrap_or(0) as f64;
                                 st.data.speed_kmh = Some(0.0);
-                                st.data.total_distance_m = Some(0);
-                                st.data.elapsed_s = Some(0);
-                                st.data.total_energy_kcal = Some(0);
-                            }
+                                (prior_elapsed, prior_distance, prior_energy)
+                            };
                             vendor_last_speed_frame = None;
                             vendor_actual_kmh = None;
                             vendor_started_at = None;
                             vendor_metric_last_tick = Instant::now();
-                            vendor_elapsed_s = 0.0;
-                            vendor_distance_m = 0.0;
-                            vendor_energy_kcal = 0.0;
-                            state::push_event(state, "ESLinker vendor link unlocked — control ready");
+                            vendor_elapsed_s = prior_elapsed;
+                            vendor_distance_m = prior_distance;
+                            vendor_energy_kcal = prior_energy;
+                            state::push_event(
+                                state,
+                                "ESLinker vendor link unlocked — control ready (session counters continued)",
+                            );
                         }
                         match b[0] {
                             0xE0 if b.len() >= 3 => {
@@ -1004,8 +1020,13 @@ async fn run_vendor_command(
         ControlCommand::Pause | ControlCommand::Stop => {
             *send_enabled = false;
             *user_halted = true;
-            let _ = write_vendor(peripheral, vendor_write, &[0x01, 0x01, 0x00]).await;
-            let _ = write_vendor(peripheral, vendor_write, &[0x04, 0x01, 0x00]).await;
+            // A single zero-speed write can be missed/dropped by the pad; repeat a
+            // few times so Stop reliably halts the belt.
+            for _ in 0..3 {
+                let _ = write_vendor(peripheral, vendor_write, &[0x01, 0x01, 0x00]).await;
+                let _ = write_vendor(peripheral, vendor_write, &[0x04, 0x01, 0x00]).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
             state::push_event(state, format!("Control → {} (vendor speed 0)", cmd.label()));
         }
         ControlCommand::RequestControl => {}
