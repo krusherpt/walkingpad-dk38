@@ -10,6 +10,11 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Discord only displays one non-listening RPC activity (the most recently set).
+/// Feishin refreshes its music activity every 15 s, so re-send our live activity
+/// every 6 s (within Discord's 5-per-20 s limit) to stay visible while walking.
+const ACTIVITY_KEEPALIVE: Duration = Duration::from_secs(6);
+
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
@@ -48,6 +53,9 @@ pub fn spawn_thread(state: SharedState) -> std::thread::JoinHandle<()> {
 fn run(state: SharedState) {
     let mut socket: Option<DiscordSocket> = None;
     let mut last_key: Option<Option<ActivityKey>> = None;
+    let mut last_sent = Instant::now() - ACTIVITY_KEEPALIVE;
+    let mut stable_start: Option<u64> = None;
+    let mut last_elapsed: Option<u16> = None;
     let mut nonce: u64 = 0;
 
     loop {
@@ -65,6 +73,8 @@ fn run(state: SharedState) {
                 d.last_activity = None;
             });
             last_key = None;
+            stable_start = None;
+            last_elapsed = None;
             std::thread::sleep(Duration::from_millis(500));
             continue;
         }
@@ -97,13 +107,35 @@ fn run(state: SharedState) {
             }
         }
 
-        let desired = build_activity(&snap);
+        if !snap.is_live() {
+            stable_start = None;
+            last_elapsed = None;
+        } else {
+            let elapsed = snap.data.elapsed_s;
+            if let (Some(prev), Some(cur)) = (last_elapsed, elapsed) {
+                if cur.saturating_add(2) < prev {
+                    stable_start = None;
+                }
+            }
+            if stable_start.is_none() {
+                let now_sec = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                stable_start = Some(now_sec.saturating_sub(elapsed.unwrap_or(0) as u64));
+            }
+            last_elapsed = elapsed;
+        }
+        let desired = build_activity(&snap, stable_start);
         let key = desired.as_ref().map(|d| d.key.clone());
-        if last_key.as_ref() != Some(&key) {
+        let changed = last_key.as_ref() != Some(&key);
+        let keepalive = desired.is_some() && last_sent.elapsed() >= ACTIVITY_KEEPALIVE;
+        if changed || keepalive {
             let s = socket.as_mut().unwrap();
             match s.set_activity(desired.as_ref(), &mut nonce) {
                 Ok(()) => {
                     last_key = Some(key);
+                    last_sent = Instant::now();
                     let text = desired.as_ref().map(|d| d.display.clone());
                     update_discord(&state, |d| {
                         d.connected = true;
@@ -142,7 +174,7 @@ fn update_discord(state: &SharedState, f: impl FnOnce(&mut DiscordState)) {
 }
 
 /// Build the activity for the current pad state, or `None` when the pad is not live.
-fn build_activity(snap: &PadState) -> Option<DesiredActivity> {
+fn build_activity(snap: &PadState, session_start: Option<u64>) -> Option<DesiredActivity> {
     if !snap.is_live() {
         return None;
     }
@@ -151,7 +183,14 @@ fn build_activity(snap: &PadState) -> Option<DesiredActivity> {
     let distance_mi =
         units::meters_to_miles(snap.data.total_distance_m.unwrap_or(0) as f64);
 
-    let details = format!("{speed_mph:.1} mph");
+    // The fallback application ID belongs to the Feishin/Soundboard application;
+    // label the line so the walking activity is unambiguous until a dedicated
+    // WalkingPad Discord application ID is configured.
+    let details = if snap.discord.client_id == crate::DEFAULT_DISCORD_CLIENT_ID {
+        format!("WalkingPad · {speed_mph:.1} mph")
+    } else {
+        format!("{speed_mph:.1} mph")
+    };
     let mut state_parts = vec![format!("{distance_mi:.2} mi")];
     if let Some(kcal) = snap.data.total_energy_kcal {
         if kcal > 0 {
@@ -160,14 +199,7 @@ fn build_activity(snap: &PadState) -> Option<DesiredActivity> {
     }
     let state_line = state_parts.join(" · ");
 
-    let now_sec = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let start_sec = snap
-        .data
-        .elapsed_s
-        .map(|elapsed| now_sec.saturating_sub(elapsed as u64));
+    let start_sec = session_start;
 
     let key = ActivityKey {
         details: details.clone(),

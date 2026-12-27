@@ -23,8 +23,10 @@ use crate::ftms::ControlCommand;
 use crate::state::{ConnectionState, PadState, SharedState};
 
 /// Fallback Discord application ID so the activity works out of the box.
-/// Override with --client-id / DISCORD_CLIENT_ID to use your own app name.
-const DEFAULT_DISCORD_CLIENT_ID: &str = "1427646997648773230";
+/// This ID belongs to the Feishin/Soundboard application, so it displays as
+/// "Feishin"; override with --client-id, DISCORD_CLIENT_ID, or
+/// `~/.config/walkingpad-dk38/discord-client-id` for a dedicated app name.
+pub(crate) const DEFAULT_DISCORD_CLIENT_ID: &str = "1427646997648773230";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -99,6 +101,7 @@ fn main() -> Result<()> {
     let client_id = cli
         .client_id
         .clone()
+        .or_else(configured_client_id)
         .unwrap_or_else(|| DEFAULT_DISCORD_CLIENT_ID.to_string());
 
     let mut allow_control = if cli.no_control {
@@ -358,6 +361,25 @@ fn shutdown_ble(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
+}
+
+fn configured_client_id() -> Option<String> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    let path = base.join("walkingpad-dk38").join("discord-client-id");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let id = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))?
+        .to_string();
+    if id.chars().all(|c| c.is_ascii_digit()) && (17..=20).contains(&id.len()) {
+        Some(id)
+    } else {
+        tracing::warn!("Ignoring invalid Discord client ID in {}", path.display());
+        None
+    }
 }
 
 fn plugin_directory(cli: &Cli) -> Option<PathBuf> {

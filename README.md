@@ -256,15 +256,32 @@ The publisher talks to the local Discord IPC socket. On this desktop Vesktop
 (arRPC)* is enabled; official Discord desktop also works. No bot token is
 required - just a Discord application ID for the activity name.
 
-The default `DISCORD_CLIENT_ID` baked in is the app ID from the existing
-NaviComCord token (`1427646997648773230`); create your own application in the
-[Discord Developer Portal](https://discord.com/developers/applications) and
-pass its ID (or set `DISCORD_CLIENT_ID`) if you want a dedicated name.
+The fallback ID (`1427646997648773230`) is actually the **Feishin/Soundboard**
+Discord application (from the existing NaviComCord bot token), so it displays
+as "Feishin". Discord's local RPC currently shows only one non-listening
+activity at a time (the most recently set one), and Feishin refreshes its music
+activity every 15 s, which previously hid this app. The publisher now re-sends
+its live activity every 6 s (within Discord's 5-updates-per-20-s limit), so the
+walking activity stays visible while walking.
+
+To get a proper **WalkingPad** application name and icon, create a free Discord
+application in the [Discord Developer Portal](https://discord.com/developers/applications?new_application=true)
+(no bot or token needed; just copy the **Application ID**), then save it:
+
+```sh
+mkdir -p ~/.config/walkingpad-dk38
+printf '%s\n' '<YOUR_APPLICATION_ID>' > ~/.config/walkingpad-dk38/discord-client-id
+```
+
+That file is read by both the GUI and headless service. You can also pass
+`--client-id <id>` or set `DISCORD_CLIENT_ID` (those override the file). When
+using a dedicated app, details show `2.0 mph`; with the fallback Feishin app ID
+the details line is prefixed `WalkingPad ·` so it is distinguishable.
 
 While live the activity shows:
 
-- details: `2.0 mph`
-- state: `0.83 mi · 92 kcal`
+- with a dedicated app: details `2.0 mph`, state `0.83 mi · 92 kcal`
+- with the fallback Feishin app: details `WalkingPad · 2.0 mph`, state `0.83 mi · 92 kcal`
 - elapsed timer from the pad's `elapsed_s`
 
 ### Plugins (archived)
