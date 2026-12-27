@@ -9,10 +9,12 @@ mod tray;
 mod ui;
 mod units;
 
+use std::fs::{File, OpenOptions};
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -136,18 +138,50 @@ fn main() -> Result<()> {
         let store = profiles::ProfileStore::load_or_default();
         state.lock().unwrap().active_profile_id = store.active_id.clone();
     }
-    let took_over_headless = if !cli.headless && cli.command.is_none() {
-        take_over_headless_service()
+
+    // Only one process may own the pad's single BLE link. GUI acquires the
+    // lock non-blocking (after stopping the headless service); headless waits
+    // for the GUI to release it. The lock is declared before the resume guard
+    // so it is still held when the headless service is started on GUI exit;
+    // the service blocks on the lock until this process drops it.
+    let gui_mode = !cli.headless && cli.command.is_none();
+    let mut owner_lock: Option<File> = None;
+    if gui_mode {
+        let file = open_owner_lock()?;
+        let took_over = take_over_headless_service();
+        if acquire_owner_lock(&file, Some(Duration::from_secs(10))) {
+            owner_lock = Some(file);
+            if took_over {
+                crate::state::push_event(
+                    &state,
+                    "Stopped headless tracker service to take over BLE; it resumes when the GUI closes",
+                );
+            }
+        } else {
+            tracing::warn!(
+                "Another walkingpad-dk38 GUI or manual tracker already owns the pad; exiting"
+            );
+            return Ok(());
+        }
     } else {
-        false
-    };
-    if took_over_headless {
-        crate::state::push_event(
-            &state,
-            "Stopped headless tracker service to take over BLE; it resumes when the GUI closes",
-        );
+        match open_owner_lock() {
+            Ok(file) => {
+                if cli.headless {
+                    tracing::info!("Waiting for another walkingpad-dk38 instance to release the pad");
+                    if acquire_owner_lock(&file, None) {
+                        owner_lock = Some(file);
+                    }
+                } else if acquire_owner_lock(&file, Some(Duration::from_secs(10))) {
+                    owner_lock = Some(file);
+                } else {
+                    bail!("Another walkingpad-dk38 GUI or tracker owns the pad; stop it first");
+                }
+            }
+            Err(e) => tracing::warn!("Could not open instance lock: {e:#}"),
+        }
     }
-    let _resume_headless = ResumeHeadlessGuard(took_over_headless);
+    let _owner_lock = owner_lock;
+    let _resume_headless = ResumeHeadlessGuard(gui_mode && _owner_lock.is_some());
     let (tx, rx) = unbounded_channel::<BleCommand>();
     rt.spawn(ble::run(
         state.clone(),
@@ -397,6 +431,47 @@ fn run_systemctl(args: &[&str]) -> bool {
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
+}
+
+fn owner_lock_path() -> PathBuf {
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        PathBuf::from(runtime).join("walkingpad-dk38.lock")
+    } else {
+        std::env::temp_dir().join(format!("walkingpad-dk38-{}.lock", unsafe { libc::getuid() }))
+    }
+}
+
+fn open_owner_lock() -> Result<File> {
+    let path = owner_lock_path();
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))
+}
+
+/// Try to take the exclusive owner lock. `wait = None` blocks until available;
+/// `Some(timeout)` returns false if another instance still owns it at timeout.
+fn acquire_owner_lock(file: &File, wait: Option<Duration>) -> bool {
+    let started = Instant::now();
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if let Some(timeout) = wait {
+            if started.elapsed() >= timeout {
+                return false;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// The headless user service owns the pad's single BLE link. When the GUI
