@@ -4,7 +4,7 @@ After=bluetooth.service graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/walkingpad-dk38 --headless
+ExecStart=%h/.local/bin/walkingpad-dk38 --headless --control
 Environment=RUST_LOG=walkingpad_dk38=info
 Restart=on-failure
 RestartSec=5

@@ -467,10 +467,12 @@ async fn connected_loop(
     // Metrics integration for vendor-only telemetry (FTMS goes silent once the
     // vendor handshake engages).
     let mut vendor_last_speed_frame: Option<Instant> = None;
+    let mut vendor_actual_kmh: Option<f64> = None;
+    let mut vendor_started_at: Option<Instant> = None;
+    let mut vendor_metric_last_tick = Instant::now();
     let mut vendor_elapsed_s = 0.0f64;
     let mut vendor_distance_m = 0.0f64;
     let mut vendor_energy_kcal = 0.0f64;
-    let mut zero_since: Option<Instant> = None;
 
     if vendor_mode {
         if allow_control && eager_control {
@@ -557,6 +559,55 @@ async fn connected_loop(
                                         crate::units::kmh_to_mph(target)
                                     );
                                 }
+                            }
+                            // The pad usually sends `0xE0` speed frames only when its speed
+                            // changes and stops FTMS telemetry once the vendor link is
+                            // unlocked. Integrate the belt's running time/distance/energy
+                            // on our own tick so Start/Pause/Stop does not freeze tracking.
+                            let running = vendor_send_enabled
+                                && !vendor_user_halted
+                                && state.lock().unwrap().target_speed > 0.01;
+                            let dt = now
+                                .duration_since(vendor_metric_last_tick)
+                                .as_secs_f64()
+                                .clamp(0.0, 2.0);
+                            vendor_metric_last_tick = now;
+                            if running {
+                                if vendor_started_at.is_none() {
+                                    vendor_started_at = Some(now);
+                                }
+                                let target = state.lock().unwrap().target_speed;
+                                let recent_actual = vendor_last_speed_frame.filter(|t| {
+                                    now.duration_since(*t) <= Duration::from_millis(2500)
+                                });
+                                let speed = match (recent_actual, vendor_actual_kmh, vendor_started_at) {
+                                    (Some(_), Some(actual), _) => actual,
+                                    (_, _, Some(started))
+                                        if now.duration_since(started) >= Duration::from_secs(3) =>
+                                    {
+                                        target
+                                    }
+                                    _ => 0.0,
+                                };
+                                let mut st = state.lock().unwrap();
+                                st.data.speed_kmh = Some(speed);
+                                if speed > 0.01 {
+                                    st.last_notification = Some(now);
+                                }
+                                ftms::apply_vendor_metrics(
+                                    &mut st.data,
+                                    &mut vendor_elapsed_s,
+                                    &mut vendor_distance_m,
+                                    &mut vendor_energy_kcal,
+                                    speed,
+                                    dt,
+                                );
+                            } else if vendor_unlocked && vendor_user_halted {
+                                vendor_started_at = None;
+                                vendor_last_speed_frame = None;
+                                vendor_actual_kmh = None;
+                                let mut st = state.lock().unwrap();
+                                st.data.speed_kmh = Some(0.0);
                             }
                         }
                     }
@@ -738,6 +789,9 @@ async fn connected_loop(
                                 st.data.total_energy_kcal = Some(0);
                             }
                             vendor_last_speed_frame = None;
+                            vendor_actual_kmh = None;
+                            vendor_started_at = None;
+                            vendor_metric_last_tick = Instant::now();
                             vendor_elapsed_s = 0.0;
                             vendor_distance_m = 0.0;
                             vendor_energy_kcal = 0.0;
@@ -750,26 +804,18 @@ async fn connected_loop(
                                 let kmh = crate::units::mph_to_kmh(mph);
                                 tracing::debug!("vendor speed frame raw={} ({mph:.1} mph)", b[2]);
                                 let now = Instant::now();
+                                vendor_last_speed_frame = Some(now);
+                                vendor_actual_kmh = Some(kmh);
                                 let mut st = state.lock().unwrap();
-                                st.data.speed_kmh = Some(kmh);
-                                st.last_notification = Some(now);
                                 if !st.target_user_set && kmh > 0.01 {
                                     st.target_speed = kmh;
                                 }
-                                if vendor_unlocked {
-                                    let dt = vendor_last_speed_frame
-                                        .map(|t| now.duration_since(t).as_secs_f64())
-                                        .unwrap_or(0.0);
-                                    vendor_last_speed_frame = Some(now);
-                                    ftms::apply_vendor_metrics(
-                                        &mut st.data,
-                                        &mut vendor_elapsed_s,
-                                        &mut vendor_distance_m,
-                                        &mut vendor_energy_kcal,
-                                        kmh,
-                                        dt,
-                                    );
+                                // Metrics are integrated by the 200 ms tick; only record
+                                // the pad-reported speed here.
+                                if vendor_unlocked && st.data.speed_kmh.is_none() {
+                                    st.data.speed_kmh = Some(kmh);
                                 }
+                                st.last_notification = Some(now);
                             }
                             0xE1 if b.len() >= 3 => tracing::debug!("vendor incline frame raw={}", b[2]),
                             0x05 => tracing::debug!("vendor status frame: {:02x?}", b),
@@ -779,66 +825,40 @@ async fn connected_loop(
                 } else if note.uuid == treadmill.uuid {
                     match TreadmillData::parse(&note.value) {
                         Ok(data) => {
-                            let live_speed = data.speed_kmh();
-                            let moving = live_speed > 0.01;
-                            {
-                                let mut st = state.lock().unwrap();
-                                if !st.target_user_set && live_speed > 0.01 {
-                                    // Follow the belt's current speed until the user picks a target.
-                                    st.target_speed = live_speed;
+                            let vendor_owner = vendor_mode && allow_control && vendor_unlocked;
+                            if vendor_owner {
+                                // Once the vendor link is active the pad stops FTMS
+                                // telemetry; ignore any late/stale FTMS frames so they
+                                // cannot reset the vendor-mode distance/time counters.
+                                tracing::debug!("ignoring FTMS treadmill notification in vendor control mode");
+                            } else {
+                                let live_speed = data.speed_kmh();
+                                let moving = live_speed > 0.01;
+                                {
+                                    let mut st = state.lock().unwrap();
+                                    if !st.target_user_set && live_speed > 0.01 {
+                                        // Follow the belt's current speed until the user picks a target.
+                                        st.target_speed = live_speed;
+                                    }
+                                    st.data = data;
+                                    st.last_notification = Some(Instant::now());
                                 }
-                                st.data = data;
-                                st.last_notification = Some(Instant::now());
-                            }
-                            if vendor_mode && allow_control && vendor_unlocked {
                                 if moving {
-                                    zero_since = None;
-                                    if !vendor_send_enabled && !vendor_user_halted {
-                                        vendor_send_enabled = true;
-                                        vendor_last_keepalive = Instant::now() - Duration::from_secs(1);
-                                        state::push_event(
-                                            state,
-                                            format!(
-                                                "Belt running at {:.1} mph — vendor keepalive tracking",
-                                                crate::units::kmh_to_mph(live_speed)
-                                            ),
-                                        );
-                                    }
-                                } else if vendor_send_enabled {
-                                    let expired = match zero_since {
-                                        None => {
-                                            zero_since = Some(Instant::now());
-                                            false
-                                        }
-                                        Some(t) => t.elapsed() >= Duration::from_secs(2),
-                                    };
-                                    if expired {
-                                        zero_since = None;
-                                        vendor_send_enabled = false;
-                                        vendor_user_halted = true;
-                                        {
-                                            let mut st = state.lock().unwrap();
-                                            st.target_user_set = false;
-                                        }
-                                        state::push_event(state, "Belt stopped externally — vendor keepalive paused");
-                                    }
-                                }
-                            }
-                            if moving {
-                                if let Some(target) = pending_speed.take() {
-                                    let cmd = ControlCommand::SetTargetSpeed(target);
-                                    if let Ok(bytes) = cmd.encode() {
-                                        match write_command_sequence(&peripheral, &control, &bytes).await {
-                                            Ok(()) => state::push_event(
-                                                state,
-                                                format!(
-                                                    "Sent target speed {:.1} mph",
-                                                    crate::units::kmh_to_mph(target)
+                                    if let Some(target) = pending_speed.take() {
+                                        let cmd = ControlCommand::SetTargetSpeed(target);
+                                        if let Ok(bytes) = cmd.encode() {
+                                            match write_command_sequence(&peripheral, &control, &bytes).await {
+                                                Ok(()) => state::push_event(
+                                                    state,
+                                                    format!(
+                                                        "Sent target speed {:.1} mph",
+                                                        crate::units::kmh_to_mph(target)
+                                                    ),
                                                 ),
-                                            ),
-                                            Err(e) => {
-                                                pending_speed = Some(target);
-                                                state::push_event(state, format!("set target speed failed: {e:#}"));
+                                                Err(e) => {
+                                                    pending_speed = Some(target);
+                                                    state::push_event(state, format!("set target speed failed: {e:#}"));
+                                                }
                                             }
                                         }
                                     }

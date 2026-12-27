@@ -2,6 +2,7 @@ mod ble;
 mod discord;
 mod ftms;
 mod history;
+mod ipc;
 mod plugins;
 mod profiles;
 mod state;
@@ -139,49 +140,74 @@ fn main() -> Result<()> {
         state.lock().unwrap().active_profile_id = store.active_id.clone();
     }
 
-    // Only one process may own the pad's single BLE link. GUI acquires the
-    // lock non-blocking (after stopping the headless service); headless waits
-    // for the GUI to release it. The lock is declared before the resume guard
-    // so it is still held when the headless service is started on GUI exit;
-    // the service blocks on the lock until this process drops it.
+    // The GUI is a pure daemon client: it owns no BLE link, history, or Discord
+    // thread. The `walkingpad-dk38.service` daemon keeps tracking across GUI
+    // restarts and handles control commands over its Unix socket.
     let gui_mode = !cli.headless && cli.command.is_none();
-    let mut owner_lock: Option<File> = None;
     if gui_mode {
-        let file = open_owner_lock()?;
-        let took_over = take_over_headless_service();
-        if acquire_owner_lock(&file, Some(Duration::from_secs(10))) {
-            owner_lock = Some(file);
-            if took_over {
-                crate::state::push_event(
-                    &state,
-                    "Stopped headless tracker service to take over BLE; it resumes when the GUI closes",
-                );
-            }
-        } else {
-            tracing::warn!(
-                "Another walkingpad-dk38 GUI or manual tracker already owns the pad; exiting"
-            );
-            return Ok(());
+        if !run_systemctl(&["is-active", "--quiet", "walkingpad-dk38.service"]) {
+            let _ = run_systemctl(&["start", "walkingpad-dk38.service"]);
         }
-    } else {
-        match open_owner_lock() {
-            Ok(file) => {
-                if cli.headless {
-                    tracing::info!("Waiting for another walkingpad-dk38 instance to release the pad");
-                    if acquire_owner_lock(&file, None) {
-                        owner_lock = Some(file);
-                    }
-                } else if acquire_owner_lock(&file, Some(Duration::from_secs(10))) {
-                    owner_lock = Some(file);
-                } else {
-                    bail!("Another walkingpad-dk38 GUI or tracker owns the pad; stop it first");
-                }
-            }
-            Err(e) => tracing::warn!("Could not open instance lock: {e:#}"),
-        }
+        let native_options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([980.0, 760.0])
+                .with_min_inner_size([820.0, 620.0])
+                .with_title("WalkingPad DK-38")
+                .with_icon(std::sync::Arc::new(app_icon())),
+            ..Default::default()
+        };
+        let (cmd_tx, cmd_rx) = unbounded_channel::<ipc::ClientCommand>();
+        let client_task = ipc::spawn_client(&rt, state.clone(), cmd_rx);
+        let ui_state = state.clone();
+        let ui_tx = cmd_tx.clone();
+        let ui_selector = selector.clone();
+        let ui_view = cli.view.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eframe::run_native(
+                "WalkingPad DK-38",
+                native_options,
+                Box::new(move |cc| {
+                    Ok(Box::new(ui::App::new(
+                        cc,
+                        ui_state.clone(),
+                        ui_tx.clone(),
+                        ui_selector.clone(),
+                        &ui_view,
+                    )))
+                }),
+            )
+        }));
+        client_task.abort();
+        rt.shutdown_background();
+        return match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(anyhow::anyhow!("GUI error: {e}")),
+            Err(_) => Err(anyhow::anyhow!("GUI panicked")),
+        };
     }
-    let _owner_lock = owner_lock;
-    let _resume_headless = ResumeHeadlessGuard(gui_mode && _owner_lock.is_some());
+
+    // Only the daemon (headless) or a one-shot --command may own the pad's
+    // single BLE link; the GUI above is only a client.
+    let _owner_lock = match open_owner_lock() {
+        Ok(file) => {
+            if cli.headless {
+                tracing::info!("Waiting for another walkingpad-dk38 daemon to release the pad");
+                if acquire_owner_lock(&file, None) {
+                    Some(file)
+                } else {
+                    None
+                }
+            } else if acquire_owner_lock(&file, Some(Duration::from_secs(10))) {
+                Some(file)
+            } else {
+                bail!("Another walkingpad-dk38 daemon or tracker owns the pad; stop it first");
+            }
+        }
+        Err(e) => {
+            tracing::warn!("Could not open instance lock: {e:#}");
+            None
+        }
+    };
     let (tx, rx) = unbounded_channel::<BleCommand>();
     rt.spawn(ble::run(
         state.clone(),
@@ -198,6 +224,16 @@ fn main() -> Result<()> {
         .map(|dir| plugins::PluginHost::start(state.clone(), tx.clone(), dir));
     let history = if cli.command.is_none() {
         Some(history::spawn(&rt, state.clone()))
+    } else {
+        None
+    };
+    let ipc_task = if cli.headless {
+        Some(ipc::spawn_server(
+            &rt,
+            state.clone(),
+            tx.clone(),
+            selector.clone(),
+        ))
     } else {
         None
     };
@@ -301,64 +337,17 @@ fn main() -> Result<()> {
         if let Some(history) = history {
             history.stop_and_flush(&rt);
         }
+        if let Some(task) = ipc_task {
+            task.abort();
+        }
+        ipc::remove_socket();
         shutdown_ble(&rt, &tx, &state);
         rt.shutdown_background();
         return Ok(());
     }
 
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 760.0])
-            .with_min_inner_size([820.0, 620.0])
-            .with_title("WalkingPad DK-38")
-            .with_icon(std::sync::Arc::new(app_icon())),
-        ..Default::default()
-    };
-
-    let ui_state = state.clone();
-    let ui_tx = tx.clone();
-    let ui_selector = selector.clone();
-    let ui_view = cli.view.clone();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        eframe::run_native(
-            "WalkingPad DK-38",
-            native_options,
-            Box::new(move |cc| {
-                Ok(Box::new(ui::App::new(
-                    cc,
-                    ui_state.clone(),
-                    ui_tx.clone(),
-                    ui_selector.clone(),
-                    &ui_view,
-                )))
-            }),
-        )
-    }));
-
-    if let Some(host) = plugin_host.as_mut() {
-        host.stop();
-    }
-    if let Some(history) = history {
-        history.stop_and_flush(&rt);
-    }
-    shutdown_ble(&rt, &tx, &state);
-    rt.shutdown_background();
-    match result {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(anyhow::anyhow!("GUI error: {e}")),
-        Err(_) => Err(anyhow::anyhow!("GUI panicked; headless tracker restored")),
-    }
-}
-
-/// Restarts the headless service when this process exits, even on panic.
-struct ResumeHeadlessGuard(bool);
-
-impl Drop for ResumeHeadlessGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            resume_headless_service();
-        }
-    }
+    // The GUI mode returned above; only headless/command reach this point.
+    bail!("internal error: unhandled mode");
 }
 
 /// Resolves on Ctrl+C or SIGTERM (systemd stop).
@@ -471,32 +460,6 @@ fn acquire_owner_lock(file: &File, wait: Option<Duration>) -> bool {
             }
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// The headless user service owns the pad's single BLE link. When the GUI
-/// starts while it is active, stop it so the GUI can connect, and remember to
-/// start it again after the GUI exits.
-fn take_over_headless_service() -> bool {
-    if !run_systemctl(&["is-active", "--quiet", "walkingpad-dk38.service"]) {
-        return false;
-    }
-    if run_systemctl(&["stop", "walkingpad-dk38.service"]) {
-        tracing::info!(
-            "Stopped headless walkingpad-dk38.service to take over BLE; it resumes when the GUI closes"
-        );
-        true
-    } else {
-        tracing::warn!("Could not stop headless walkingpad-dk38.service; GUI may not connect");
-        false
-    }
-}
-
-fn resume_headless_service() {
-    if run_systemctl(&["start", "walkingpad-dk38.service"]) {
-        tracing::info!("Started headless walkingpad-dk38.service again after GUI exit");
-    } else {
-        tracing::warn!("Could not restart headless walkingpad-dk38.service after GUI exit");
     }
 }
 

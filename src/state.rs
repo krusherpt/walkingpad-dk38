@@ -4,9 +4,11 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
+
 use crate::ftms::{MachineFeatures, TreadmillData};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionState {
     Disconnected,
     Scanning,
@@ -34,7 +36,7 @@ impl ConnectionState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub name: Option<String>,
     pub address: Option<String>,
@@ -46,14 +48,14 @@ pub struct DeviceInfo {
     pub features: Option<MachineFeatures>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeedRange {
     pub min_kmh: f64,
     pub max_kmh: f64,
     pub increment_kmh: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginStatus {
     pub name: String,
     pub description: Option<String>,
@@ -62,7 +64,7 @@ pub struct PluginStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscordState {
     pub enabled: bool,
     pub client_id: String,
@@ -116,7 +118,8 @@ pub struct PadState {
     pub plugins: Vec<PluginStatus>,
 }
 
-pub const DEFAULT_CONTROL_SPEED: f64 = 3.0;
+/// Default target speed: 2.0 mph (the pad's native display unit) in km/h.
+pub const DEFAULT_CONTROL_SPEED: f64 = 3.218688;
 
 impl Default for PadState {
     fn default() -> Self {

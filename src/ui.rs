@@ -8,9 +8,9 @@ use eframe::egui;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::ble::BleCommand;
 use crate::ftms::ControlCommand;
 use crate::history::{self, SessionRecord};
+use crate::ipc::ClientCommand;
 use crate::profiles::{Profile, ProfileStore, Sex};
 use crate::state::{ConnectionState, PadState, SharedState};
 use crate::units;
@@ -119,10 +119,12 @@ struct SessionEdit {
 
 pub struct App {
     state: SharedState,
-    tx: UnboundedSender<BleCommand>,
+    tx: UnboundedSender<ClientCommand>,
     selector: String,
     discord_enabled: bool,
     discord_client_id: String,
+    discord_dirty: bool,
+    discord_sent: Option<(bool, String)>,
     speed_slider: f64,
     slider_touched: bool,
     show_settings: bool,
@@ -147,7 +149,7 @@ impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         state: SharedState,
-        tx: UnboundedSender<BleCommand>,
+        tx: UnboundedSender<ClientCommand>,
         selector: String,
         initial_view: &str,
     ) -> Self {
@@ -171,6 +173,8 @@ impl App {
             selector,
             discord_enabled: enabled,
             discord_client_id: client_id,
+            discord_dirty: false,
+            discord_sent: None,
             speed_slider: units::kmh_to_mph(target),
             slider_touched: false,
             show_settings: false,
@@ -196,17 +200,17 @@ impl App {
         }
     }
 
-    fn send(&self, cmd: BleCommand) {
+    fn send(&self, cmd: ClientCommand) {
         let _ = self.tx.send(cmd);
     }
 
     fn dispatch_control(&self, req: ControlRequest) {
         match req {
             ControlRequest::Start { target } => {
-                self.send(BleCommand::Control(ControlCommand::SetTargetSpeed(target)));
-                self.send(BleCommand::Control(ControlCommand::StartOrResume));
+                self.send(ClientCommand::Control(ControlCommand::SetTargetSpeed(target)));
+                self.send(ClientCommand::Control(ControlCommand::StartOrResume));
             }
-            ControlRequest::Single(cmd) => self.send(BleCommand::Control(cmd)),
+            ControlRequest::Single(cmd) => self.send(ClientCommand::Control(cmd)),
         }
     }
 
@@ -228,6 +232,9 @@ impl App {
         match self.profiles.save(&self.profiles_path) {
             Ok(()) => {
                 self.state.lock().unwrap().active_profile_id = self.profiles.active_id.clone();
+                self.send(ClientCommand::SetActiveProfile(
+                    self.profiles.active_id.clone(),
+                ));
                 crate::state::push_event(&self.state, event);
             }
             Err(e) => crate::state::push_event(&self.state, format!("Profiles save failed: {e}")),
@@ -789,15 +796,24 @@ impl eframe::App for App {
             self.initialized = true;
         }
 
-        // Push UI-owned Discord settings into shared state (the Discord thread polls it).
-        {
-            let mut s = self.state.lock().unwrap();
-            if s.discord.enabled != self.discord_enabled {
-                s.discord.enabled = self.discord_enabled;
+        // Discord settings are applied by the daemon; forward edits over IPC and
+        // otherwise follow the daemon's latest state.
+        if self.discord_dirty {
+            let desired = (self.discord_enabled, self.discord_client_id.clone());
+            if self.discord_sent.as_ref() != Some(&desired) {
+                self.send(ClientCommand::SetDiscord {
+                    enabled: desired.0,
+                    client_id: desired.1.clone(),
+                });
+                self.discord_sent = Some(desired.clone());
             }
-            if s.discord.client_id != self.discord_client_id {
-                s.discord.client_id = self.discord_client_id.clone();
+            if st.discord.enabled == desired.0 && st.discord.client_id == desired.1 {
+                self.discord_dirty = false;
+                self.discord_sent = None;
             }
+        } else {
+            self.discord_enabled = st.discord.enabled;
+            self.discord_client_id = st.discord.client_id.clone();
         }
 
         let (min_speed_kmh, max_speed_kmh) = speed_bounds(&st);
@@ -867,11 +883,9 @@ impl eframe::App for App {
                             .clicked()
                         {
                             if st.connection == ConnectionState::Disconnected {
-                                self.send(BleCommand::Connect {
-                                    device: self.selector.clone(),
-                                });
+                                self.send(ClientCommand::Connect);
                             } else {
-                                self.send(BleCommand::Disconnect);
+                                self.send(ClientCommand::Disconnect);
                             }
                         }
                     });
@@ -941,17 +955,25 @@ impl eframe::App for App {
                             ui.add_space(8.0);
 
                             ui.label(RichText::new("Discord activity").strong().color(FG));
-                            ui.checkbox(
-                                &mut self.discord_enabled,
-                                "Publish current speed and distance to Discord activity",
-                            );
+                            if ui
+                                .checkbox(
+                                    &mut self.discord_enabled,
+                                    "Publish current speed and distance to Discord activity",
+                                )
+                                .changed()
+                            {
+                                self.discord_dirty = true;
+                            }
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Application (client) ID").color(MUTED));
-                                ui.add(
+                                let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.discord_client_id)
                                         .desired_width(240.0)
                                         .hint_text("Discord application ID"),
                                 );
+                                if resp.changed() {
+                                    self.discord_dirty = true;
+                                }
                             });
                             ui.small(
                                 RichText::new(

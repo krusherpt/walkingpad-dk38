@@ -267,9 +267,12 @@ impl SessionTracker {
             let energy = snap.data.total_energy_kcal.unwrap_or(0) as u32;
             let speed = snap.data.speed_kmh();
             if let Some(active) = &mut self.active {
-                let reset = elapsed.saturating_add(2) < active.last_elapsed
-                    || distance.saturating_add(10) < active.last_distance
-                    || energy.saturating_add(2) < active.last_energy;
+                // Counters are cumulative for one belt session and only ever
+                // decrease when the pad starts a new session (including the
+                // vendor handshake reset), so any decrease is a reset.
+                let reset = elapsed < active.last_elapsed
+                    || distance < active.last_distance
+                    || energy < active.last_energy;
                 if reset {
                     let finished = self.active.take().map(|a| a.finish());
                     if has_activity(elapsed, distance, energy, speed) {

@@ -33,17 +33,26 @@ Rust controller GUI + headless tracker for the **Lichico DK-38AB-2** walking pad
   is loaded at startup. The HTTP bridge previously caused a port conflict when
   the GUI and headless tracker ran together.
 - Belt controls (Start/Pause/Stop/Set speed): implemented over the ESLinker
-  vendor service (FFF1/FFF2, the same protocol the Besyfit app uses).
-  Handshake/unlock, Start, Pause, Resume and Stop were verified live on an
-  unoccupied pad at 1.9 mph: Start ramps up after the pad countdown, Pause/Stop
-  bring the belt to 0 mph (about 6 s deceleration) and the vendor link stays
-  engaged between commands. The first command in a session still triggers the
-  handshake, which stops/resets the belt session, so use it on an idle pad.
-  The FTMS Control Point path is kept for other FTMS pads without the vendor
-  service. See **Control protocol notes** below.
+  vendor service (FFF1/FFF2, the same protocol the Besyfit app uses), with
+  **2.0 mph** as the default target speed. Handshake/unlock, Start, Pause,
+  Resume and Stop were verified live on an unoccupied pad: Start ramps up after
+  the pad countdown, Pause/Stop bring the belt to 0 mph (about 6 s
+  deceleration) and the vendor link stays engaged between commands. The first
+  command in a session still triggers the handshake, which stops/resets the
+  belt session, so use it on an idle pad. The FTMS Control Point path is kept
+  for other FTMS pads without the vendor service. See **Control protocol
+  notes** below.
 - Session history (JSONL), today totals and vendor-speed metric integration:
-  verified live, including vendor-control mode distance/elapsed integration
-  from `0xE0` speed frames during a Start/Pause/Resume/Stop test.
+  verified live. Once the vendor link is active the pad stops FTMS telemetry,
+  so distance/time/energy are integrated on the BLE tick (0.2 s) from the
+  running target/real speed instead of waiting for `0xE0` frames; Start, wait,
+  and Stop kept accumulating correctly (11 s / 10 m in a live test) and
+  `active.json` retained the session. Stale FTMS treadmill notifications are
+  ignored in vendor mode so they cannot reset the counters.
+- GUI as daemon client: verified live — GUI connected to
+  `$XDG_RUNTIME_DIR/walkingpad-dk38.sock`, displayed daemon telemetry, and the
+  daemon stayed active while the GUI was open; IPC Start/Stop test left
+  tracking intact.
 - Profiles, History/Profiles GUI views and session notes/activity editing:
   verified live in the GUI (dashboard, profiles and history views captured).
 - Android Health Connect companion (`android/health-connect-sync/`): Kotlin
@@ -96,11 +105,19 @@ Other ESLinker / YIJIAN FTMS walking pads may work; other vendors are untested.
 flowchart LR
   P[Walking pad<br/>ESLinker FTMS] -- 2ACC / 2AD4 / 2ACD / 2AD3 / 2ADA --> B[BLE task]
   B -- FFF2 handshake + speed frames --> P
-  B --> S[(PadState)]
-  S --> G[egui controller GUI]
+  B --> S[(PadState in daemon)]
   S --> D[Discord IPC SET_ACTIVITY]
   S --> H[Session history/profiles]
+  S <-- Unix socket IPC --> G[egui GUI client]
 ```
+
+The **`walkingpad-dk38.service` daemon** (`--headless --control`) owns the only
+BLE connection, belt control, Discord activity, history recorder and IPC
+server (`$XDG_RUNTIME_DIR/walkingpad-dk38.sock`). The **GUI is a client**: it
+streams state snapshots from the daemon and sends Start/Pause/Stop/set-speed,
+connect/disconnect and Discord/profile settings over IPC. Starting or closing
+the GUI never restarts BLE or interrupts tracking; if the service is not
+running when the GUI opens, the GUI starts it.
 
 - **BLE** (`src/ble.rs`): scans for the configured name/MAC, connects, subscribes
   to `2ACD`/`2AD3`/`2ADA`/`2AD9` and the vendor notify characteristic `FFF1`,
@@ -129,16 +146,18 @@ flowchart LR
   year/sex, daily time and distance goals, and notes. The active profile id is
   stamped on new sessions; the GUI edits body metrics in imperial units and
   shows BMI/age.
+- **IPC** (`src/ipc.rs`): daemon-side Unix socket server streams JSON state
+  snapshots and accepts control/config commands; the GUI-side client reconnects
+  automatically and mirrors snapshots into the UI state.
 - **GUI** (`src/ui.rs`): egui/eframe dark dashboard with **Dashboard**,
   **History** and **Profiles** tabs, live tiles, controls, device info, Discord
   status and an event log. History shows the in-progress session,
   completed sessions (date/time, duration, distance, avg/max speed, kcal,
   profile, activity, notes) with search/filter and an Edit dialog for activity
   and notes. Profiles shows today's goal progress, all-time totals and the
-  profile editor. The first control command asks for confirmation because
-  engaging the vendor link stops/resets the current belt session. Starting the
-  GUI stops an active `walkingpad-dk38.service` (headless owns the pad BLE
-  link) and starts it again when the GUI exits.
+  profile editor. Controls send commands to the daemon over IPC; the first
+  control command asks for confirmation because engaging the vendor link
+  stops/resets the current belt session.
 
 ## Build and run
 
@@ -357,12 +376,15 @@ systemctl --user daemon-reload
 systemctl --user enable --now walkingpad-dk38
 ```
 
-Only one BLE connection is possible at a time. The processes share an exclusive
-owner lock (`$XDG_RUNTIME_DIR/walkingpad-dk38.lock`): starting the GUI stops an
-active `walkingpad-dk38.service`, takes over the pad connection, and starts the
-service again when the GUI exits; a second GUI instance exits with "already
-owns the pad"; and a headless service started while the GUI is open waits for
-the lock and takes over when the GUI exits.
+Only one BLE connection is possible at a time. The daemon holds an exclusive
+owner lock (`$XDG_RUNTIME_DIR/walkingpad-dk38.lock`) and serves the GUI over
+`$XDG_RUNTIME_DIR/walkingpad-dk38.sock`. Open the GUI whenever you like; it
+attaches to the running daemon and closing it leaves tracking, Discord and
+history untouched. Start the service with `systemctl --user start
+walkingpad-dk38` once; the GUI can also start it automatically. The unit passes
+`--control` so client commands can use lazy vendor control (no handshake until
+the first Start/Pause/Stop/Set speed command). `--command` one-shots still
+respect the owner lock and will refuse while the daemon owns the pad.
 
 ## Project layout
 

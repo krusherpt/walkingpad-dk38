@@ -9,8 +9,8 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, ToolTip, Tray};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::ble::BleCommand;
 use crate::ftms::ControlCommand;
+use crate::ipc::ClientCommand;
 use crate::state::{ConnectionState, SharedState};
 
 pub type TrayHandle = Handle<TrayApp>;
@@ -33,7 +33,7 @@ static TRAY_ICON: LazyLock<Icon> = LazyLock::new(|| {
 
 pub struct TrayApp {
     state: SharedState,
-    tx: UnboundedSender<BleCommand>,
+    tx: UnboundedSender<ClientCommand>,
     ctx: egui::Context,
 }
 
@@ -50,7 +50,7 @@ impl TrayApp {
     }
 
     fn send(&self, cmd: ControlCommand) {
-        let _ = self.tx.send(BleCommand::Control(cmd));
+        let _ = self.tx.send(ClientCommand::Control(cmd));
         self.ctx.request_repaint();
     }
 }
@@ -151,7 +151,7 @@ impl Tray for TrayApp {
 /// Start the StatusNotifierItem tray service. Returns `None` if no tray host is available.
 pub fn start(
     state: SharedState,
-    tx: UnboundedSender<BleCommand>,
+    tx: UnboundedSender<ClientCommand>,
     ctx: egui::Context,
 ) -> Option<TrayHandle> {
     let tray = TrayApp { state, tx, ctx };

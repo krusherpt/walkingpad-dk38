@@ -9,6 +9,7 @@
 //! - Fitness Machine Status `0x2ADA`
 
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::units;
 
@@ -30,7 +31,7 @@ pub const FLAG_FORCE_AND_POWER: u16 = 1 << 12;
 ///
 /// Every field is optional because the Flags bitfield decides what is present.
 /// `Instantaneous Speed` is the odd one out: present when bit 0 is *clear*.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TreadmillData {
     pub flags: u16,
     pub speed_kmh: Option<f64>,
@@ -206,7 +207,7 @@ pub fn apply_vendor_metrics(
 }
 
 /// Decoded Fitness Machine Feature (`0x2ACC`): machine features + target setting features.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineFeatures {
     pub machine: u32,
     pub target: u32,
