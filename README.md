@@ -347,10 +347,12 @@ systemctl --user daemon-reload
 systemctl --user enable --now walkingpad-dk38
 ```
 
-Only one BLE connection is possible at a time. Starting the GUI automatically
-stops an active `walkingpad-dk38.service`, takes over the pad connection, and
-starts the headless service again when the GUI exits, so there is no manual
-stop/start step.
+Only one BLE connection is possible at a time. The processes share an exclusive
+owner lock (`$XDG_RUNTIME_DIR/walkingpad-dk38.lock`): starting the GUI stops an
+active `walkingpad-dk38.service`, takes over the pad connection, and starts the
+service again when the GUI exits; a second GUI instance exits with "already
+owns the pad"; and a headless service started while the GUI is open waits for
+the lock and takes over when the GUI exits.
 
 ## Project layout
 
